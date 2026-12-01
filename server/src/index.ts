@@ -5,16 +5,15 @@ import cors from 'cors'
 import express from 'express'
 import {
   applyJudgmentToPair,
-  applyVoteToLeaderboard,
   db,
   ensureExperimentExists,
   ensureModelExists,
   ensureTaskExists,
   mapPair,
-  recordDailyCost,
+  rebuildAnalyticsFromPairs,
   type ArenaPairRow,
-  weightedRubric,
 } from './db.ts'
+import { calculateAnalytics, isRubric, type AnalyticsPair, type JudgeCost } from './services/analytics.ts'
 import { judgePairwise } from './services/judge.ts'
 import {
   callLlmChat,
@@ -206,6 +205,7 @@ app.put('/api/tasks/:id', (req, res) => {
     expected_elements: JSON.stringify(next.expectedElements),
     difficulty: next.difficulty,
   })
+  rebuildAnalyticsFromPairs()
   res.json(next)
 })
 
@@ -424,30 +424,18 @@ app.post('/api/arena/:id/vote', (req, res) => {
     return
   }
 
-  const judgedAt = new Date().toISOString()
-  db.prepare(
-    `UPDATE arena_pairs SET vote=@vote, rubric_a=@rubric_a, rubric_b=@rubric_b, judged_at=@judged_at WHERE id=@id`,
-  ).run({
-    id: row.id,
-    vote,
-    rubric_a: rubricA ? JSON.stringify(rubricA) : row.rubric_a,
-    rubric_b: rubricB ? JSON.stringify(rubricB) : row.rubric_b,
-    judged_at: judgedAt,
-  })
-
-  applyVoteToLeaderboard(row.model_a_id, row.model_b_id, vote, row.vote)
-
-  if (rubricA) {
-    const score = weightedRubric(rubricA)
-    db.prepare(
-      `UPDATE leaderboard SET avg_score = (avg_score * 0.95) + (? * 0.05) WHERE model_id = ?`,
-    ).run(score, row.model_a_id)
+  if ((rubricA != null && !isRubric(rubricA)) || (rubricB != null && !isRubric(rubricB))) {
+    res.status(400).json({error:'Oceny muszą być liczbami całkowitymi od 1 do 5.'})
+    return
   }
-  if (rubricB) {
-    const score = weightedRubric(rubricB)
-    db.prepare(
-      `UPDATE leaderboard SET avg_score = (avg_score * 0.95) + (? * 0.05) WHERE model_id = ?`,
-    ).run(score, row.model_b_id)
+  if (row.model_a_error || row.model_b_error) { res.status(400).json({error:'Nie można ocenić nieudanego pojedynku.'}); return }
+  const a = rubricA ? JSON.stringify(rubricA) : row.rubric_a
+  const b = rubricB ? JSON.stringify(rubricB) : row.rubric_b
+  if (row.vote !== vote || row.rubric_a !== a || row.rubric_b !== b) {
+    db.transaction(() => {
+      db.prepare(`UPDATE arena_pairs SET vote=?,rubric_a=?,rubric_b=?,judged_at=? WHERE id=?`).run(vote,a,b,new Date().toISOString(),row.id)
+      rebuildAnalyticsFromPairs()
+    })()
   }
 
   const updated = db.prepare(`SELECT * FROM arena_pairs WHERE id = ?`).get(req.params.id) as ArenaPairRow
@@ -688,7 +676,11 @@ app.post('/api/judge/universal', async (req, res) => {
 })
 
 app.delete('/api/arena/:id', (req, res) => {
-  const info = db.prepare(`DELETE FROM arena_pairs WHERE id = ?`).run(req.params.id)
+  const info = db.transaction(() => {
+    const result = db.prepare(`DELETE FROM arena_pairs WHERE id = ?`).run(req.params.id)
+    if (result.changes) rebuildAnalyticsFromPairs()
+    return result
+  })()
   if (info.changes === 0) {
     res.status(404).json({ error: 'Pair not found' })
     return
@@ -729,129 +721,14 @@ app.post('/api/arena/generate', async (req, res) => {
   ensureExperimentExists(experimentId, 'Pojedynki Areny na żywo')
   ensureTaskExists(taskId, promptText.slice(0, 60), promptText)
 
-  // Pobierz szablon promptu
-  const variantRow = db
-    .prepare(`SELECT template FROM prompt_variants WHERE id = ?`)
-    .get(promptVariantId) as { template: string } | undefined
-  const template = variantRow?.template ?? '{{task}}'
-
-  // Przygotuj właściwy prompt
-  let renderedPrompt = template.replace('{{task}}', promptText)
-  if (renderedPrompt.includes('{{criteria}}')) {
-    const taskRow = db.prepare(`SELECT criteria FROM tasks WHERE id = ?`).get(taskId) as
-      | { criteria: string }
-      | undefined
-    renderedPrompt = renderedPrompt.replace('{{criteria}}', taskRow?.criteria ?? 'Ogólna poprawność i precyzja')
+  const taskRow = db.prepare(`SELECT criteria FROM tasks WHERE id = ?`).get(taskId) as {criteria:string} | undefined
+  try {
+    const pair = await generateArenaPair({taskId, taskContent:promptText, taskTitle:promptText.slice(0,60), criteria:taskRow?.criteria,
+      experimentId, promptVariant:promptVariantId, modelAId, modelBId, apiKey:body.config?.apiKey, baseUrl:body.config?.baseUrl, temperature:body.config?.temperature, maxTokens:body.config?.maxTokens})
+    res.status(201).json(mapPair(pair))
+  } catch (err) {
+    res.status(502).json({error:err instanceof Error ? err.message : 'Błąd generowania'})
   }
-
-  const messages: Array<{ role: 'user'; content: string }> = [
-    { role: 'user', content: renderedPrompt },
-  ]
-
-  const llmConfig = body.config ?? {}
-
-  // Równoległe odpytywanie modeli
-  const [resA, resB] = await Promise.allSettled([
-    callLlmChat(messages, {
-      model: modelAId,
-      apiKey: llmConfig.apiKey,
-      baseUrl: llmConfig.baseUrl,
-      temperature: llmConfig.temperature,
-      maxTokens: llmConfig.maxTokens,
-    }),
-    callLlmChat(messages, {
-      model: modelBId,
-      apiKey: llmConfig.apiKey,
-      baseUrl: llmConfig.baseUrl,
-      temperature: llmConfig.temperature,
-      maxTokens: llmConfig.maxTokens,
-    }),
-  ])
-
-  const outcomeA =
-    resA.status === 'fulfilled'
-      ? resA.value
-      : {
-          content: `[BŁĄD MODELU A]: ${resA.reason instanceof Error ? resA.reason.message : String(resA.reason)}`,
-          latencyMs: 0,
-          tokensIn: 0,
-          tokensOut: 0,
-          costUsd: 0,
-          modelId: modelAId,
-          error: resA.reason instanceof Error ? resA.reason.message : String(resA.reason),
-        }
-
-  const outcomeB =
-    resB.status === 'fulfilled'
-      ? resB.value
-      : {
-          content: `[BŁĄD MODELU B]: ${resB.reason instanceof Error ? resB.reason.message : String(resB.reason)}`,
-          latencyMs: 0,
-          tokensIn: 0,
-          tokensOut: 0,
-          costUsd: 0,
-          modelId: modelBId,
-          error: resB.reason instanceof Error ? resB.reason.message : String(resB.reason),
-        }
-
-  // Nie zapisuj porównań z błędem API (czerwone w Arenie)
-  if (outcomeA.error || outcomeB.error) {
-    const msg = [outcomeA.error, outcomeB.error].filter(Boolean).join(' | ')
-    res.status(502).json({ error: `Błąd API modelu — para nie została zapisana: ${msg}` })
-    return
-  }
-
-  const pairId = `pair-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-  const leftIsA = Math.random() < 0.5 ? 1 : 0
-
-  const newPairRow: ArenaPairRow = {
-    id: pairId,
-    task_id: taskId,
-    experiment_id: experimentId,
-    prompt_variant: promptVariantId,
-    prompt_text: renderedPrompt,
-    model_a_id: modelAId,
-    model_a_content: outcomeA.content,
-    model_a_latency_ms: outcomeA.latencyMs,
-    model_a_tokens_in: outcomeA.tokensIn,
-    model_a_tokens_out: outcomeA.tokensOut,
-    model_a_cost_usd: outcomeA.costUsd,
-    model_a_hallucinated: 0,
-    model_a_error: outcomeA.error ?? null,
-    model_b_id: modelBId,
-    model_b_content: outcomeB.content,
-    model_b_latency_ms: outcomeB.latencyMs,
-    model_b_tokens_in: outcomeB.tokensIn,
-    model_b_tokens_out: outcomeB.tokensOut,
-    model_b_cost_usd: outcomeB.costUsd,
-    model_b_hallucinated: 0,
-    model_b_error: outcomeB.error ?? null,
-    left_is_a: leftIsA,
-    vote: null,
-    rubric_a: null,
-    rubric_b: null,
-    judged_at: null,
-  }
-
-  db.prepare(`
-    INSERT INTO arena_pairs (
-      id, task_id, experiment_id, prompt_variant, prompt_text,
-      model_a_id, model_a_content, model_a_latency_ms, model_a_tokens_in, model_a_tokens_out,
-      model_a_cost_usd, model_a_hallucinated, model_a_error,
-      model_b_id, model_b_content, model_b_latency_ms, model_b_tokens_in, model_b_tokens_out,
-      model_b_cost_usd, model_b_hallucinated, model_b_error,
-      left_is_a, vote, rubric_a, rubric_b, judged_at
-    ) VALUES (
-      @id, @task_id, @experiment_id, @prompt_variant, @prompt_text,
-      @model_a_id, @model_a_content, @model_a_latency_ms, @model_a_tokens_in, @model_a_tokens_out,
-      @model_a_cost_usd, @model_a_hallucinated, @model_a_error,
-      @model_b_id, @model_b_content, @model_b_latency_ms, @model_b_tokens_in, @model_b_tokens_out,
-      @model_b_cost_usd, @model_b_hallucinated, @model_b_error,
-      @left_is_a, @vote, @rubric_a, @rubric_b, @judged_at
-    )
-  `).run(newPairRow)
-
-  res.status(201).json(mapPair(newPairRow))
 })
 
 /** Unikalne pary (pełny round-robin). */
@@ -980,11 +857,9 @@ app.post('/api/experiments/:id/run', async (req, res) => {
                     judgeModel: bodyConfig.judgeModel || llmConfig.judgeModel,
                   }),
                 )
-              } catch {
-                recordDailyCost(pairRow.model_a_cost_usd + pairRow.model_b_cost_usd, 0)
+              } catch (err) {
+                errors.push({taskId:task.id,modelA:modelAId,modelB:modelBId,error:`Sędzia: ${err instanceof Error ? err.message : String(err)}`})
               }
-            } else {
-              recordDailyCost(pairRow.model_a_cost_usd + pairRow.model_b_cost_usd, 0)
             }
           } catch (err: unknown) {
             errors.push({
@@ -1027,6 +902,32 @@ const TESTED_LEADERBOARD_SQL = `
   ORDER BY elo DESC
 `
 
+// Scoped analytics without mutating global tables; each Elo starts at 1200.
+app.get('/api/analytics/scoped', (req, res) => {
+  const scope = req.query.origin ?? 'live'
+  if (typeof scope !== 'string' || !['live','legacy','demo','all'].includes(scope)) { res.status(400).json({error:'Nieznane pochodzenie danych'}); return }
+  const where = scope === 'all' ? '' : ' WHERE p.origin=?'
+  const args = scope === 'all' ? [] : [scope]
+  const rows = db.prepare(`SELECT p.*,t.category FROM arena_pairs p JOIN tasks t ON t.id=p.task_id${where}`).all(...args) as AnalyticsPair[]
+  const costs = db.prepare(`SELECT j.created_at,j.cost FROM judge_cost_events j JOIN arena_pairs p ON p.id=j.pair_id${where}`).all(...args) as JudgeCost[]
+  const data = calculateAnalytics(rows,costs)
+  const leaderboard = data.leaderboard.filter(r=>r.wins+r.losses+r.ties+r.both_bad>0).sort((a,b)=>b.elo-a.elo || a.model_id.localeCompare(b.model_id)).map(r=>({modelId:r.model_id,wins:r.wins,losses:r.losses,ties:r.ties,bothBad:r.both_bad,elo:Math.round(r.elo),avgScore:r.avg_score,scoreCount:r.score_count,hallucinationChecked:r.hallucination_checked,avgLatencyMs:r.avg_latency_ms,totalCostUsd:r.total_cost_usd,hallucinationRate:r.hallucination_rate,errorRate:r.error_rate,categoryScores:JSON.parse(r.category_scores)}))
+  const checked = data.leaderboard.reduce((n,r)=>n+r.hallucination_checked,0)
+  const flags = data.leaderboard.reduce((n,r)=>n+r.hallucination_count,0)
+  const generationEvents = scope === 'all' || scope === 'live' ? db.prepare('SELECT * FROM generation_events ORDER BY id').all() as Array<{success:number;metadata:string;cost_usd:number|null;[k:string]:unknown}> : []
+  const events = generationEvents.map(r=>({...r,metadata:JSON.parse(r.metadata)}))
+  const costSources = {api:0,estimated:0,unknown:0,legacy:0}
+  for (const row of rows) for (const raw of [row.model_a_meta,row.model_b_meta]) {
+    if (!raw) costSources.legacy++
+    else { const source: unknown = JSON.parse(raw).costSource; if (source === 'api' || source === 'estimated' || source === 'unknown') costSources[source]++; else costSources.unknown++ }
+  }
+  const judged = data.daily.reduce((n,r)=>n+r.comparisons,0)
+  res.json({origin:scope, leaderboard, categories:data.categories.map(r=>({category:r.category,avgScore:r.avg_score,comparisons:r.comparisons,hallucinations:r.hallucinations})),
+    variants:data.variants.map(r=>({variant:r.variant,avgScore:r.avg_score,winRate:null,hallucinations:r.hallucinations,avgLatency:r.avg_latency})),
+    daily:data.daily, overview:{totalComparisons:judged,totalCostUsd:data.daily.reduce((n,r)=>n+r.cost,0),avgHallucinationRate:checked?flags/checked:0,hallucinationChecked:checked,topModelId:leaderboard[0]?.modelId??null,topElo:leaderboard[0]?.elo??null,costSources,generationCalls:events.length,generationFailures:events.filter(r=>!r.success).length},
+    pairs:rows.map(mapPair),generationEvents:events})
+})
+
 app.get('/api/analytics/overview', (_req, res) => {
   const pairs = (
     db.prepare(`SELECT COUNT(*) AS c FROM arena_pairs`).get() as { c: number }
@@ -1039,16 +940,14 @@ app.get('/api/analytics/overview', (_req, res) => {
   const cost = (
     db
       .prepare(
-        `SELECT COALESCE(SUM(total_cost_usd), 0) AS s FROM leaderboard
-         WHERE (wins + losses + ties + both_bad) > 0`,
+        `SELECT COALESCE(SUM(cost), 0) AS s FROM cost_daily`,
       )
       .get() as { s: number }
   ).s
   const avgHalluc = (
     db
       .prepare(
-        `SELECT COALESCE(AVG(hallucination_rate), 0) AS a FROM leaderboard
-         WHERE (wins + losses + ties + both_bad) > 0`,
+        `SELECT COALESCE(1.0*SUM(hallucination_count)/NULLIF(SUM(hallucination_checked),0),0) AS a FROM leaderboard`,
       )
       .get() as { a: number }
   ).a
@@ -1066,6 +965,7 @@ app.get('/api/analytics/overview', (_req, res) => {
     totalComparisons: judged,
     totalCostUsd: cost,
     avgHallucinationRate: avgHalluc,
+    hallucinationChecked: (db.prepare(`SELECT COALESCE(SUM(hallucination_checked),0) AS n FROM leaderboard`).get() as {n:number}).n,
     topModelId: top?.model_id ?? null,
     topElo: top?.elo ?? null,
   })
@@ -1085,6 +985,8 @@ app.get('/api/analytics/leaderboard', (_req, res) => {
     hallucination_rate: number
     error_rate: number
     category_scores: string
+    score_count: number
+    hallucination_checked: number
   }>
   res.json(
     rows.map((r) => ({
@@ -1095,6 +997,8 @@ app.get('/api/analytics/leaderboard', (_req, res) => {
       bothBad: r.both_bad,
       elo: Math.round(r.elo),
       avgScore: r.avg_score,
+      scoreCount: r.score_count,
+      hallucinationChecked: r.hallucination_checked,
       avgLatencyMs: r.avg_latency_ms,
       totalCostUsd: r.total_cost_usd,
       hallucinationRate: r.hallucination_rate,
@@ -1139,7 +1043,7 @@ app.get('/api/analytics/prompt-variants', (_req, res) => {
     rows.map((r) => ({
       variant: r.variant,
       avgScore: r.avg_score,
-      winRate: r.win_rate,
+      winRate: null, // Wspólny wariant obu odpowiedzi nie ma własnego win rate.
       hallucinations: r.hallucinations,
       avgLatency: r.avg_latency,
     })),
@@ -1147,7 +1051,7 @@ app.get('/api/analytics/prompt-variants', (_req, res) => {
 })
 
 app.get('/api/analytics/cost-over-time', (_req, res) => {
-  const rows = db.prepare(`SELECT day, cost, comparisons FROM cost_daily`).all()
+  const rows = db.prepare(`SELECT day, cost, comparisons FROM cost_daily ORDER BY day`).all()
   res.json(rows)
 })
 
@@ -1162,6 +1066,8 @@ app.get('/api/analytics/export', (_req, res) => {
     bothBad: r.both_bad,
     elo: r.elo,
     avgScore: r.avg_score,
+    scoreCount: r.score_count,
+    hallucinationChecked: r.hallucination_checked,
     avgLatencyMs: r.avg_latency_ms,
     totalCostUsd: r.total_cost_usd,
     hallucinationRate: r.hallucination_rate,
@@ -1174,7 +1080,7 @@ app.get('/api/analytics/export', (_req, res) => {
     leaderboard,
     pairs,
     categoryStats: db.prepare(`SELECT * FROM category_stats`).all(),
-    promptVariantStats: db.prepare(`SELECT * FROM prompt_variant_stats`).all(),
+    promptVariantStats: (db.prepare(`SELECT * FROM prompt_variant_stats`).all() as Array<Record<string,unknown>>).map(r => ({...r,win_rate:null})),
     costOverTime: db.prepare(`SELECT * FROM cost_daily`).all(),
   })
 })

@@ -14,16 +14,18 @@ import {
   promptVariants,
 } from './data/mockData.ts'
 import type { ArenaPair, RubricScores, VoteResult } from './types/index.ts'
+import { calculateAnalytics, isRubric } from './services/analytics.ts'
+export { weightedRubric } from './services/analytics.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const dataDir = path.join(__dirname, '..', 'data')
-const dbPath = path.join(dataDir, 'modeleval.sqlite')
+const dbPath = process.env.MODELEVAL_DB_PATH || path.join(dataDir, 'modeleval.sqlite')
 const demoDbPath = path.join(dataDir, 'demo.sqlite')
 
 if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true })
 
 /** Przy pierwszym starcie (brak lokalnej bazy) skopiuj snapshot demo z repo. */
-if (!fs.existsSync(dbPath) && fs.existsSync(demoDbPath)) {
+if (!process.env.MODELEVAL_DB_PATH && !fs.existsSync(dbPath) && fs.existsSync(demoDbPath)) {
   fs.copyFileSync(demoDbPath, dbPath)
   console.log(`[db] Restored demo snapshot → ${dbPath}`)
 }
@@ -337,10 +339,6 @@ function seedIfEmpty() {
   console.log(`[db] Seeded SQLite at ${dbPath}`)
 }
 
-initSchema()
-seedIfEmpty()
-syncCatalogModels()
-maybeRebuildStaleAnalytics()
 
 export type ArenaPairRow = {
   id: string
@@ -369,11 +367,18 @@ export type ArenaPairRow = {
   rubric_a: string | null
   rubric_b: string | null
   judged_at: string | null
+  origin?: 'demo' | 'legacy' | 'live'
+  generated_at?: string | null
+  model_a_meta?: string | null
+  model_b_meta?: string | null
+  hallucination_checked?: number
 }
 
 export function mapPair(row: ArenaPairRow): ArenaPair {
   return {
     id: row.id,
+    origin: row.origin ?? 'legacy',
+    generatedAt: row.generated_at ?? null,
     taskId: row.task_id,
     experimentId: row.experiment_id,
     promptVariant: row.prompt_variant as ArenaPair['promptVariant'],
@@ -386,6 +391,8 @@ export function mapPair(row: ArenaPairRow): ArenaPair {
       tokensIn: row.model_a_tokens_in,
       tokensOut: row.model_a_tokens_out,
       costUsd: row.model_a_cost_usd,
+      metadata: row.model_a_meta ? JSON.parse(row.model_a_meta) : null,
+      hallucinationStatus: row.hallucination_checked === 1 ? (row.model_a_hallucinated ? 'flagged' : 'not_flagged') : 'unchecked',
       hallucinated: Boolean(row.model_a_hallucinated),
       error: row.model_a_error,
     },
@@ -396,6 +403,8 @@ export function mapPair(row: ArenaPairRow): ArenaPair {
       tokensIn: row.model_b_tokens_in,
       tokensOut: row.model_b_tokens_out,
       costUsd: row.model_b_cost_usd,
+      metadata: row.model_b_meta ? JSON.parse(row.model_b_meta) : null,
+      hallucinationStatus: row.hallucination_checked === 1 ? (row.model_b_hallucinated ? 'flagged' : 'not_flagged') : 'unchecked',
       hallucinated: Boolean(row.model_b_hallucinated),
       error: row.model_b_error,
     },
@@ -404,12 +413,6 @@ export function mapPair(row: ArenaPairRow): ArenaPair {
     rubricB: row.rubric_b ? (JSON.parse(row.rubric_b) as RubricScores) : null,
     judgedAt: row.judged_at,
   }
-}
-
-const ELO_K = 24
-
-function expectedScore(ra: number, rb: number) {
-  return 1 / (1 + 10 ** ((rb - ra) / 400))
 }
 
 export function ensureModelExists(modelId: string, modelName?: string, provider?: string) {
@@ -467,263 +470,97 @@ export function ensureTaskExists(taskId: string, title?: string, content?: strin
   }
 }
 
-export function applyVoteToLeaderboard(
-  modelAId: string,
-  modelBId: string,
-  vote: VoteResult,
-  previousVote: VoteResult | null,
-) {
-  // For simplicity, only apply delta when going from null -> vote (first judgment)
-  if (previousVote) return
-
-  ensureModelExists(modelAId)
-  ensureModelExists(modelBId)
-
-  const get = db.prepare(`SELECT model_id, wins, losses, ties, both_bad, elo FROM leaderboard WHERE model_id = ?`)
-  const a = get.get(modelAId) as
-    | { model_id: string; wins: number; losses: number; ties: number; both_bad: number; elo: number }
-    | undefined
-  const b = get.get(modelBId) as
-    | { model_id: string; wins: number; losses: number; ties: number; both_bad: number; elo: number }
-    | undefined
-  if (!a || !b) return
-
-  let scoreA = 0.5
-  let scoreB = 0.5
-  const update = db.prepare(
-    `UPDATE leaderboard SET wins = @wins, losses = @losses, ties = @ties, both_bad = @both_bad, elo = @elo WHERE model_id = @model_id`,
-  )
-
-  if (vote === 'a_wins') {
-    scoreA = 1
-    scoreB = 0
-    a.wins += 1
-    b.losses += 1
-  } else if (vote === 'b_wins') {
-    scoreA = 0
-    scoreB = 1
-    b.wins += 1
-    a.losses += 1
-  } else if (vote === 'tie') {
-    a.ties += 1
-    b.ties += 1
-  } else {
-    a.both_bad += 1
-    b.both_bad += 1
-    return
+function migrateAnalytics() {
+  const add = (table: string, column: string) => {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{name:string}>
+    if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
   }
-
-  const ea = expectedScore(a.elo, b.elo)
-  const eb = expectedScore(b.elo, a.elo)
-  a.elo = a.elo + ELO_K * (scoreA - ea)
-  b.elo = b.elo + ELO_K * (scoreB - eb)
-
-  update.run({ ...a, model_id: a.model_id })
-  update.run({ ...b, model_id: b.model_id })
+  db.transaction(() => {
+    add('arena_pairs', 'hallucination_checked')
+    add('leaderboard', 'score_count')
+    add('leaderboard', 'hallucination_checked')
+    add('leaderboard', 'hallucination_count')
+    db.exec(`CREATE TABLE IF NOT EXISTS judge_cost_events (
+      id INTEGER PRIMARY KEY, pair_id TEXT NOT NULL, created_at TEXT NOT NULL, cost REAL NOT NULL,
+      FOREIGN KEY(pair_id) REFERENCES arena_pairs(id) ON DELETE CASCADE
+    )`)
+  })()
 }
 
-export function weightedRubric(scores: RubricScores): number {
-  return (
-    scores.correctness * 0.35 +
-    scores.instructionFollow * 0.25 +
-    scores.completeness * 0.2 +
-    scores.clarity * 0.1 +
-    scores.verifiability * 0.1
-  )
-}
-
-/**
- * Czyści seedowane / zniekształcone statystyki i przebudowuje je
- * wyłącznie z realnych, ocenionych par w arena_pairs.
- */
+/** Derived tables only. Source pairs and judgment timestamps are never changed. */
 export function rebuildAnalyticsFromPairs() {
-  db.exec(`
-    DELETE FROM leaderboard;
-    DELETE FROM category_stats;
-    DELETE FROM prompt_variant_stats;
-    DELETE FROM cost_daily;
-  `)
-
-  const pairs = db
-    .prepare(
-      `SELECT * FROM arena_pairs WHERE vote IS NOT NULL ORDER BY judged_at ASC, id ASC`,
-    )
-    .all() as ArenaPairRow[]
-
-  for (const row of pairs) {
-    const rubricA = row.rubric_a
-      ? (JSON.parse(row.rubric_a) as RubricScores)
-      : {
-          correctness: 3,
-          instructionFollow: 3,
-          completeness: 3,
-          clarity: 3,
-          verifiability: 3,
-        }
-    const rubricB = row.rubric_b
-      ? (JSON.parse(row.rubric_b) as RubricScores)
-      : {
-          correctness: 3,
-          instructionFollow: 3,
-          completeness: 3,
-          clarity: 3,
-          verifiability: 3,
-        }
-
-    const task = db.prepare(`SELECT category FROM tasks WHERE id = ?`).get(row.task_id) as
-      | { category: string }
-      | undefined
-
-    // previousVote=null: każdy głos z historii ma być policzony od zera
-    applyJudgmentToPair({
-      pairId: row.id,
-      vote: row.vote as VoteResult,
-      rubricA,
-      rubricB,
-      hallucinationA: Boolean(row.model_a_hallucinated),
-      hallucinationB: Boolean(row.model_b_hallucinated),
-      previousVote: null,
-      modelAId: row.model_a_id,
-      modelBId: row.model_b_id,
-      category: task?.category,
-      promptVariant: row.prompt_variant,
-      pairCostUsd: row.model_a_cost_usd + row.model_b_cost_usd,
-      judgeCostUsd: 0,
-    })
-
-    // Nie nadpisuj judged_at / vote — applyJudgment już ustawił te same wartości
-  }
-
-  db.prepare(
-    `INSERT OR REPLACE INTO meta (key, value) VALUES ('analytics_rebuilt_v2', ?)`,
-  ).run(new Date().toISOString())
-
-  console.log(`[db] Rebuilt analytics from ${pairs.length} judged pairs`)
-  return pairs.length
-}
-
-export function maybeRebuildStaleAnalytics() {
-  const flag = db.prepare(`SELECT value FROM meta WHERE key = 'analytics_rebuilt_v2'`).get() as
-    | { value: string }
-    | undefined
-  if (flag) return
-  rebuildAnalyticsFromPairs()
-}
-
-export function recordDailyCost(costUsd: number, comparisons = 1) {
-  const day = new Date().toLocaleDateString('pl-PL', {
-    day: '2-digit',
-    month: '2-digit',
-  })
-  db.prepare(
-    `INSERT INTO cost_daily (day, cost, comparisons) VALUES (@day, @cost, @comparisons)
-     ON CONFLICT(day) DO UPDATE SET
-       cost = cost + excluded.cost,
-       comparisons = comparisons + excluded.comparisons`,
-  ).run({ day, cost: costUsd, comparisons })
+  return db.transaction(() => {
+    const pairs = db.prepare(`SELECT p.*, t.category FROM arena_pairs p JOIN tasks t ON t.id=p.task_id`).all() as import('./services/analytics.ts').AnalyticsPair[]
+    const costs = db.prepare(`SELECT created_at,cost FROM judge_cost_events`).all() as import('./services/analytics.ts').JudgeCost[]
+    const data = calculateAnalytics(pairs,costs)
+    db.exec(`DELETE FROM leaderboard; DELETE FROM category_stats; DELETE FROM prompt_variant_stats; DELETE FROM cost_daily;`)
+    const insert = (table: string, rows: Record<string, unknown>[]) => {
+      if (!rows.length) return
+      const fields = Object.keys(rows[0])
+      const stmt = db.prepare(`INSERT INTO ${table} (${fields.join(',')}) VALUES (${fields.map(k=>'@'+k).join(',')})`)
+      for (const row of rows) stmt.run(row)
+    }
+    for (const row of data.leaderboard) {
+      // Historical pairs can reference model IDs missing from the catalog.
+      ensureModelExists(row.model_id)
+      db.prepare(`DELETE FROM leaderboard WHERE model_id=?`).run(row.model_id)
+    }
+    insert('leaderboard',data.leaderboard)
+    insert('category_stats',data.categories)
+    insert('prompt_variant_stats',data.variants)
+    insert('cost_daily',data.daily)
+    return data
+  })()
 }
 
 export function applyJudgmentToPair(opts: {
-  pairId: string
-  vote: VoteResult
-  rubricA: RubricScores
-  rubricB: RubricScores
-  hallucinationA?: boolean
-  hallucinationB?: boolean
-  previousVote: VoteResult | null
-  modelAId: string
-  modelBId: string
-  category?: string
-  promptVariant?: string
-  pairCostUsd?: number
-  judgeCostUsd?: number
+  pairId: string; vote: VoteResult; rubricA: RubricScores; rubricB: RubricScores;
+  hallucinationA?: boolean; hallucinationB?: boolean; previousVote: VoteResult | null;
+  modelAId: string; modelBId: string; category?: string; promptVariant?: string;
+  pairCostUsd?: number; judgeCostUsd?: number;
 }) {
-  const judgedAt = new Date().toISOString()
-  db.prepare(
-    `UPDATE arena_pairs SET
-      vote = @vote,
-      rubric_a = @rubric_a,
-      rubric_b = @rubric_b,
-      model_a_hallucinated = @ha,
-      model_b_hallucinated = @hb,
-      judged_at = @judged_at
-     WHERE id = @id`,
-  ).run({
-    id: opts.pairId,
-    vote: opts.vote,
-    rubric_a: JSON.stringify(opts.rubricA),
-    rubric_b: JSON.stringify(opts.rubricB),
-    ha: opts.hallucinationA ? 1 : 0,
-    hb: opts.hallucinationB ? 1 : 0,
-    judged_at: judgedAt,
-  })
-
-  applyVoteToLeaderboard(opts.modelAId, opts.modelBId, opts.vote, opts.previousVote)
-
-  const scoreA = weightedRubric(opts.rubricA)
-  const scoreB = weightedRubric(opts.rubricB)
-  db.prepare(
-    `UPDATE leaderboard SET avg_score = CASE WHEN avg_score = 0 THEN ? ELSE (avg_score * 0.9) + (? * 0.1) END WHERE model_id = ?`,
-  ).run(scoreA, scoreA, opts.modelAId)
-  db.prepare(
-    `UPDATE leaderboard SET avg_score = CASE WHEN avg_score = 0 THEN ? ELSE (avg_score * 0.9) + (? * 0.1) END WHERE model_id = ?`,
-  ).run(scoreB, scoreB, opts.modelBId)
-
-  if (opts.hallucinationA || opts.hallucinationB) {
-    if (opts.hallucinationA) {
-      db.prepare(
-        `UPDATE leaderboard SET hallucination_rate = MIN(1.0, hallucination_rate * 0.9 + 0.1) WHERE model_id = ?`,
-      ).run(opts.modelAId)
+  if (!isRubric(opts.rubricA) || !isRubric(opts.rubricB) || !['a_wins','b_wins','tie','both_bad'].includes(opts.vote)) throw new Error('Nieprawidłowa ocena')
+  db.transaction(() => {
+    const now = new Date().toISOString()
+    const checked = typeof opts.hallucinationA === 'boolean' && typeof opts.hallucinationB === 'boolean'
+    const info = db.prepare(`UPDATE arena_pairs SET vote=@vote, rubric_a=@a, rubric_b=@b,
+      model_a_hallucinated=@ha, model_b_hallucinated=@hb, hallucination_checked=@checked, judged_at=@now WHERE id=@id`)
+      .run({vote:opts.vote,a:JSON.stringify(opts.rubricA),b:JSON.stringify(opts.rubricB),ha:opts.hallucinationA ? 1:0,hb:opts.hallucinationB ? 1:0,checked:checked?1:0,now,id:opts.pairId})
+    if (!info.changes) throw new Error('Pair not found')
+    if (typeof opts.judgeCostUsd === 'number' && Number.isFinite(opts.judgeCostUsd) && opts.judgeCostUsd >= 0) {
+      db.prepare(`INSERT INTO judge_cost_events(pair_id,created_at,cost) VALUES(?,?,?)`).run(opts.pairId,now,opts.judgeCostUsd)
     }
-    if (opts.hallucinationB) {
-      db.prepare(
-        `UPDATE leaderboard SET hallucination_rate = MIN(1.0, hallucination_rate * 0.9 + 0.1) WHERE model_id = ?`,
-      ).run(opts.modelBId)
-    }
-  }
-
-  if (opts.category) {
-    const avg = (scoreA + scoreB) / 2
-    const hall = (opts.hallucinationA ? 1 : 0) + (opts.hallucinationB ? 1 : 0)
-    db.prepare(
-      `INSERT INTO category_stats (category, avg_score, comparisons, hallucinations)
-       VALUES (@category, @avg_score, 1, @hall)
-       ON CONFLICT(category) DO UPDATE SET
-         avg_score = (avg_score * comparisons + excluded.avg_score) / (comparisons + 1),
-         comparisons = comparisons + 1,
-         hallucinations = hallucinations + excluded.hallucinations`,
-    ).run({ category: opts.category, avg_score: avg, hall })
-  }
-
-  if (opts.promptVariant) {
-    const winRate =
-      opts.vote === 'a_wins' || opts.vote === 'b_wins' ? 1 : opts.vote === 'tie' ? 0.5 : 0
-    const avg = (scoreA + scoreB) / 2
-    const hallRate =
-      ((opts.hallucinationA ? 1 : 0) + (opts.hallucinationB ? 1 : 0)) / 2
-    db.prepare(
-      `INSERT INTO prompt_variant_stats (variant, avg_score, win_rate, hallucinations, avg_latency)
-       VALUES (@variant, @avg_score, @win_rate, @hall, 0)
-       ON CONFLICT(variant) DO UPDATE SET
-         avg_score = (avg_score + excluded.avg_score) / 2,
-         win_rate = (win_rate + excluded.win_rate) / 2,
-         hallucinations = (hallucinations + excluded.hallucinations) / 2`,
-    ).run({
-      variant: opts.promptVariant,
-      avg_score: avg,
-      win_rate: winRate,
-      hall: hallRate,
-    })
-  }
-
-  const totalCost = (opts.pairCostUsd ?? 0) + (opts.judgeCostUsd ?? 0)
-  if (totalCost > 0) {
-    recordDailyCost(totalCost, 1)
-    db.prepare(
-      `UPDATE leaderboard SET total_cost_usd = total_cost_usd + ? WHERE model_id = ?`,
-    ).run((opts.pairCostUsd ?? 0) / 2 + (opts.judgeCostUsd ?? 0) / 2, opts.modelAId)
-    db.prepare(
-      `UPDATE leaderboard SET total_cost_usd = total_cost_usd + ? WHERE model_id = ?`,
-    ).run((opts.pairCostUsd ?? 0) / 2 + (opts.judgeCostUsd ?? 0) / 2, opts.modelBId)
-  }
+    rebuildAnalyticsFromPairs()
+  })()
 }
+
+function migrateProvenance() {
+  db.transaction(() => {
+    const columns = db.prepare('PRAGMA table_info(arena_pairs)').all() as Array<{name:string}>
+    const first = !columns.some(c => c.name === 'origin')
+    for (const [name, definition] of Object.entries({origin: "TEXT NOT NULL DEFAULT 'legacy'", generated_at: 'TEXT', model_a_meta: 'TEXT', model_b_meta: 'TEXT'})) {
+      if (!columns.some(c => c.name === name)) db.exec(`ALTER TABLE arena_pairs ADD COLUMN ${name} ${definition}`)
+    }
+    if (first && fs.existsSync(demoDbPath)) {
+      const snapshot = new Database(demoDbPath, { readonly: true, fileMustExist: true })
+      try {
+        const rows = snapshot.prepare('SELECT id FROM arena_pairs').all() as Array<{id:string}>
+        const mark = db.prepare("UPDATE arena_pairs SET origin='demo' WHERE id=? AND origin='legacy'")
+        for (const row of rows) mark.run(row.id)
+      } finally { snapshot.close() }
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS generation_events (
+      id INTEGER PRIMARY KEY, pair_id TEXT NOT NULL, side TEXT NOT NULL,
+      experiment_id TEXT NOT NULL, task_id TEXT NOT NULL, created_at TEXT NOT NULL,
+      requested_model TEXT NOT NULL, success INTEGER NOT NULL, metadata TEXT NOT NULL,
+      cost_usd REAL, error TEXT
+    ); CREATE INDEX IF NOT EXISTS idx_generation_pair ON generation_events(pair_id);`)
+  })()
+}
+
+initSchema()
+seedIfEmpty()
+syncCatalogModels()
+migrateAnalytics()
+migrateProvenance()
+rebuildAnalyticsFromPairs()

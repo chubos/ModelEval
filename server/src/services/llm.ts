@@ -14,6 +14,13 @@ export interface LlmCompletionResult {
   costUsd: number
   modelId: string
   error?: string
+  costSource?: 'api' | 'estimated' | 'unknown'
+  usageKnown?: boolean
+  requestedModelId?: string
+  provider?: string
+  generationId?: string
+  finishReason?: string
+  attempts?: number
 }
 
 // Ceny orientacyjne za 1M tokenów (prompt / completion w USD) dla popularnych modeli,
@@ -50,8 +57,9 @@ export const MODEL_ALIASES: Record<string, string> = {
 }
 
 export function resolveModelName(model: string): string {
+  if (typeof model !== 'string') return ''
   const trimmed = model.trim()
-  return MODEL_ALIASES[trimmed] || trimmed
+  return Object.hasOwn(MODEL_ALIASES, trimmed) ? MODEL_ALIASES[trimmed] : trimmed
 }
 
 export function normalizeBaseUrl(inputUrl?: string): string {
@@ -79,126 +87,195 @@ export function resolveApiKey(providedKey?: string): string {
   return key
 }
 
+const REQUEST_TIMEOUT_MS = 60_000
+const MAX_ATTEMPTS = 3
+const MAX_RETRY_WAIT_MS = 15_000
+
+type JsonRecord = Record<string, unknown>
+
+function record(value: unknown): JsonRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as JsonRecord
+    : {}
+}
+
+function nonnegative(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value : undefined
+}
+
+function tokenCount(value: unknown): number | undefined {
+  const count = nonnegative(value)
+  return count !== undefined && Number.isSafeInteger(count) ? count : undefined
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function safeDetail(value: unknown, apiKey: string): string {
+  const text = stringValue(value) ?? 'Brak szczegółów od dostawcy'
+  return (apiKey ? text.split(apiKey).join('[UKRYTO]') : text)
+    .replace(/sk-[A-Za-z0-9_-]{12,}/g, '[UKRYTO]')
+    .slice(0, 600)
+}
+
+function parseJson(text: string): JsonRecord | undefined {
+  try { return record(JSON.parse(text)) } catch { return undefined }
+}
+
+function retryDelay(response: Response, attempt: number, data: JsonRecord): number | undefined {
+  const source = stringValue(record(record(data.error).metadata).limit_source) ?? ''
+  if (/daily|day|credit|key_limit|quota/i.test(source)) return undefined
+  const raw = response.headers.get('retry-after')
+  let wait = 1000 * 2 ** (attempt - 1)
+  if (raw !== null) {
+    const seconds = Number(raw)
+    const parsed = raw.trim() !== '' && Number.isFinite(seconds)
+      ? seconds * 1000 : Date.parse(raw) - Date.now()
+    if (Number.isFinite(parsed)) wait = Math.max(wait, parsed)
+  } else {
+    const reset = response.headers.get('x-ratelimit-reset')
+    if (reset) {
+      const n = Number(reset)
+      if (Number.isFinite(n) && n > 0) {
+        const epochMs = n >= 1e12 ? n : n >= 1e9 ? n * 1000 : undefined
+        if (epochMs !== undefined) wait = Math.max(wait, epochMs - Date.now())
+      }
+    }
+  }
+  return wait <= MAX_RETRY_WAIT_MS ? wait : undefined
+}
+
+function apiError(status: number, model: string, detail: string): Error {
+  const labels: Record<number, string> = {
+    400: 'Nieprawidłowe parametry zapytania',
+    401: 'Błąd autoryzacji: sprawdź klucz API',
+    402: 'Brak środków lub osiągnięto limit wydatków',
+    403: 'Brak uprawnień do wykonania zapytania',
+    404: 'Nie znaleziono modelu lub endpointu',
+    429: 'Przekroczono limit zapytań lub dostawca jest przeciążony',
+    500: 'Błąd wewnętrzny dostawcy',
+    502: 'Błąd bramy dostawcy',
+    503: 'Dostawca chwilowo niedostępny',
+    504: 'Przekroczono czas oczekiwania u dostawcy',
+  }
+  return new Error(`${labels[status] ?? 'Błąd API'} (${status}, model: ${model}). Szczegóły: ${detail}`)
+}
+
 export async function callLlmChat(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   config: LlmRequestConfig,
 ): Promise<LlmCompletionResult> {
   const apiKey = resolveApiKey(config.apiKey)
   const baseUrl = normalizeBaseUrl(config.baseUrl)
+  let url: URL
+  try { url = new URL(baseUrl) } catch { throw new Error('Nieprawidłowy adres Base URL.') }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('Base URL musi być adresem HTTP(S) bez danych logowania, parametrów i fragmentu.')
+  }
+  const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  if (url.protocol === 'http:' && !isLocal) {
+    throw new Error('Nieszyfrowane HTTP jest dozwolone tylko dla lokalnego API.')
+  }
+  if (!apiKey && !isLocal) {
+    throw new Error('Brak klucza API. Podaj klucz w Ustawieniach lub w pliku .env.')
+  }
   const endpoint = `${baseUrl}/chat/completions`
-
-  if (!apiKey) {
-    throw new Error(
-      'Brak klucza API. Podaj klucz w Ustawieniach aplikacji lub zdefiniuj zmienną środowiskową OPENROUTER_API_KEY w pliku .env.',
-    )
-  }
-
+  const isOpenRouter = ['openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'].includes(url.hostname)
   const model = resolveModelName(config.model)
-  if (!model) {
-    throw new Error('Nie określono nazwy modelu.')
-  }
-
+  if (!model) throw new Error('Nie określono nazwy modelu.')
   const temperature = config.temperature ?? 0.2
   const maxTokens = config.maxTokens ?? 1024
-
+  if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+    throw new Error('Temperatura musi należeć do zakresu 0–2.')
+  }
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1) {
+    throw new Error('Limit tokenów musi być dodatnią liczbą całkowitą.')
+  }
+  if (!Array.isArray(messages) || !messages.length || messages.some(m => !m || !['system', 'user', 'assistant'].includes(m.role) || typeof m.content !== 'string' || !m.content.trim())) {
+    throw new Error('Zapytanie zawiera nieprawidłowe lub puste wiadomości.')
+  }
   const payload = {
-    model,
-    messages,
-    temperature,
-    max_tokens: maxTokens,
+    model, messages, temperature, max_tokens: maxTokens,
+    ...(isOpenRouter ? { usage: { include: true } } : {}),
   }
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${apiKey}`,
-    // Nagłówki rekomendowane przez OpenRouter.ai:
-    'HTTP-Referer': 'http://localhost:5173',
-    'X-Title': 'ModelEval Arena',
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`
+  if (isOpenRouter) {
+    headers['HTTP-Referer'] = 'http://localhost:5173'
+    headers['X-Title'] = 'ModelEval Arena'
   }
-
-  const startTime = Date.now()
-
-  let response: Response
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    })
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err)
-    throw new Error(`Błąd połączenia sieciowego z API (${endpoint}): ${message}`)
-  }
-
-  const latencyMs = Date.now() - startTime
-
-  if (!response.ok) {
-    let errorDetail = ''
+  const start = performance.now()
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    let response: Response
+    let raw: string
     try {
-      const errorJson = await response.json()
-      errorDetail =
-        errorJson?.error?.message ||
-        errorJson?.message ||
-        JSON.stringify(errorJson)
-    } catch {
-      errorDetail = await response.text().catch(() => '')
+      response = await fetch(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(payload),
+        signal: controller.signal, redirect: 'error',
+      })
+      raw = await response.text()
+    } catch (err: unknown) {
+      if (controller.signal.aborted) throw new Error(`Timeout (60 s) dla modelu ${model}.`)
+      throw new Error(`Błąd połączenia z API (${model}): ${safeDetail(err instanceof Error ? err.message : err, apiKey)}`)
+    } finally {
+      clearTimeout(timer)
     }
-
-    if (response.status === 401) {
-      throw new Error(
-        `Błąd autoryzacji (401 Unauthorized): Nieprawidłowy klucz API dla dostawcy ${baseUrl}. Szczegóły: ${errorDetail}`,
-      )
+    const data = parseJson(raw)
+    if (!response.ok) {
+      const errorBody = data ?? {}
+      const error = record(errorBody.error)
+      const detail = safeDetail(error.message ?? errorBody.message ?? raw, apiKey)
+      const delay = retryDelay(response, attempt, errorBody)
+      if ([429, 503].includes(response.status) && attempt < MAX_ATTEMPTS && delay !== undefined) {
+        await new Promise<void>(resolve => setTimeout(resolve, delay))
+        continue
+      }
+      throw apiError(response.status, model, detail)
     }
-    if (response.status === 402) {
-      throw new Error(
-        `Brak środków na koncie (402 Payment Required / Insufficient Credits): Uzupełnij kredyty na OpenRouter lub u wybranego dostawcy. Szczegóły: ${errorDetail}`,
-      )
+    if (!data) throw new Error(`API zwróciło nieprawidłowy JSON (${model}).`)
+    if (data.error != null) {
+      throw new Error(`Błąd w odpowiedzi API (${model}): ${safeDetail(record(data.error).message ?? data.error, apiKey)}`)
     }
-    if (response.status === 429) {
-      throw new Error(
-        `Przekroczono limit zapytań (429 Rate Limit Exceeded): Zbyt wiele żądań lub wyczerpany limit minutowy. Szczegóły: ${errorDetail}`,
-      )
+    const choice = record(Array.isArray(data.choices) ? data.choices[0] : undefined)
+    if (choice.error != null || choice.finish_reason === 'error') {
+      throw new Error(`Generowanie zakończone błędem (${model}): ${safeDetail(record(choice.error).message, apiKey)}`)
     }
-    if (response.status === 404) {
-      throw new Error(
-        `Model nie został znaleziony (404 Not Found): Sprawdź czy nazwa modelu "${model}" jest poprawna dla dostawcy ${baseUrl}.`,
-      )
+    const content = stringValue(record(choice.message).content)
+    if (!content) {
+      throw new Error(`Model ${model} zwrócił pustą odpowiedź (finish_reason: ${safeDetail(choice.finish_reason, apiKey)}).`)
     }
-
-    throw new Error(
-      `Błąd API (${response.status} ${response.statusText}): ${errorDetail || 'Nieznany błąd dostawcy'}`,
-    )
+    const usage = record(data.usage)
+    const input = tokenCount(usage.prompt_tokens)
+    const output = tokenCount(usage.completion_tokens)
+    const tokensIn = input ?? 0
+    const tokensOut = output ?? 0
+    const usageKnown = input !== undefined && output !== undefined
+    const actualModel = stringValue(data.model) ?? model
+    let costUsd = 0
+    let costSource: NonNullable<LlmCompletionResult['costSource']> = 'unknown'
+    const reportedCost = nonnegative(usage.cost) ?? nonnegative(usage.total_cost)
+    if (reportedCost !== undefined) {
+      costUsd = reportedCost
+      costSource = 'api'
+    } else if (isOpenRouter && (model.endsWith(':free') || model === 'openrouter/free')) {
+      costSource = 'estimated'
+    } else if (isOpenRouter && usageKnown && Object.hasOwn(MODEL_PRICING, actualModel)) {
+      const price = MODEL_PRICING[actualModel]
+      costUsd = (tokensIn * price.promptPer1M + tokensOut * price.completionPer1M) / 1_000_000
+      costSource = 'estimated'
+    }
+    return {
+      content,
+      latencyMs: Math.round(performance.now() - start),
+      tokensIn, tokensOut, costUsd, costSource, usageKnown,
+      modelId: actualModel, requestedModelId: model,
+      provider: stringValue(data.provider), generationId: stringValue(data.id),
+      finishReason: stringValue(choice.finish_reason), attempts: attempt,
+    }
   }
-
-  const data = await response.json()
-
-  const choice = data.choices?.[0]
-  const content = choice?.message?.content ?? ''
-  const tokensIn = Number(data.usage?.prompt_tokens ?? 0)
-  const tokensOut = Number(data.usage?.completion_tokens ?? 0)
-
-  // Wyliczanie kosztu
-  let costUsd = 0
-  if (typeof data.usage?.total_cost === 'number') {
-    costUsd = data.usage.total_cost
-  } else {
-    const pricing = MODEL_PRICING[model]
-    if (pricing) {
-      costUsd =
-        (tokensIn / 1_000_000) * pricing.promptPer1M +
-        (tokensOut / 1_000_000) * pricing.completionPer1M
-    } else {
-      // Domyślna szacunkowa stawka orientacyjna (np. $0.5 / 1M prompt, $1.5 / 1M completion)
-      costUsd = (tokensIn / 1_000_000) * 0.5 + (tokensOut / 1_000_000) * 1.5
-    }
-  }
-
-  return {
-    content: content.trim(),
-    latencyMs,
-    tokensIn,
-    tokensOut,
-    costUsd: Math.round(costUsd * 100000) / 100000,
-    modelId: model,
-  }
+  throw new Error(`Nie udało się uzyskać odpowiedzi modelu ${model}.`)
 }

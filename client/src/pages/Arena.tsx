@@ -32,13 +32,14 @@ import type {
   BenchmarkTask,
   ExampleTask,
   ModelInfo,
+  ModelResponse,
   PromptVariant,
   PromptVariantId,
   RubricScores,
   VoteResult,
 } from '../types'
 import { cn } from '../utils/cn'
-import { emptyRubric, formatMs, formatUsd, weightedScore } from '../utils/scoring'
+import { emptyRubric, formatMs, weightedScore } from '../utils/scoring'
 import { getStoredSettings } from '../utils/settings'
 
 const voteOptions: {
@@ -127,7 +128,7 @@ function ResponsePanel({
 }: {
   side: 'A' | 'B'
   content: string
-  meta: { latencyMs: number; tokensOut: number; costUsd: number; hallucinated?: boolean; error?: string | null }
+  meta: ModelResponse
   revealedName?: string
 }) {
   const isError = Boolean(meta.error)
@@ -146,8 +147,8 @@ function ResponsePanel({
         <div className="flex items-center gap-3 font-mono text-[11px] text-arena-dim">
           {meta.latencyMs > 0 && <span>{formatMs(meta.latencyMs)}</span>}
           {meta.tokensOut > 0 && <span>{meta.tokensOut} tok</span>}
-          {meta.costUsd > 0 && <span>{formatUsd(meta.costUsd)}</span>}
-          {meta.hallucinated && <Badge tone="danger">halucynacja?</Badge>}
+          <span title="Źródło kosztu">{!meta.metadata ? `arch. $${meta.costUsd.toFixed(6)}` : meta.metadata.costSource === 'unknown' ? 'koszt nieznany' : `${meta.metadata.costSource === 'estimated' ? '~' : ''}$${meta.costUsd.toFixed(6)}`}</span>
+          {meta.hallucinationStatus === 'flagged' && <Badge tone="danger">flaga sędziego</Badge>}
           {isError && <Badge tone="danger">Błąd API</Badge>}
         </div>
       </div>

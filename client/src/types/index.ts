@@ -73,7 +73,25 @@ export interface ExperimentConfig {
   createdAt: string
 }
 
+export type DataOrigin = 'demo' | 'legacy' | 'live'
+export interface GenerationMetadata {
+  costSource: 'api' | 'estimated' | 'unknown'
+  usageKnown: boolean
+  requestedModelId: string
+  actualModelId: string | null
+  provider: string | null
+  generationId: string | null
+  finishReason: string | null
+  attempts: number | null
+  temperature: number
+  maxTokens: number
+  latencyMs: number | null
+  tokensIn: number | null
+  tokensOut: number | null
+}
 export interface ModelResponse {
+  metadata?: GenerationMetadata | null
+  hallucinationStatus?: 'flagged' | 'not_flagged' | 'unchecked' 
   modelId: string
   content: string
   latencyMs: number
@@ -85,6 +103,8 @@ export interface ModelResponse {
 }
 
 export interface ArenaPair {
+  origin?: DataOrigin
+  generatedAt?: string | null
   id: string
   taskId: string
   experimentId: string
@@ -108,6 +128,8 @@ export interface LeaderboardEntry {
   bothBad: number
   elo: number
   avgScore: number
+  scoreCount: number
+  hallucinationChecked: number
   avgLatencyMs: number
   totalCostUsd: number
   hallucinationRate: number

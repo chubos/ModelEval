@@ -43,12 +43,14 @@ function readChartTheme() {
 }
 
 export function Dashboard() {
+  const [origin,setOrigin] = useState<'live'|'demo'|'legacy'|'all'>('live')
+  const [snapshot,setSnapshot] = useState<unknown>(null)
   const [chartTheme, setChartTheme] = useState(readChartTheme)
   const [models, setModels] = useState<ModelInfo[]>([])
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([])
   const [categoryStats, setCategoryStats] = useState<CategoryStat[]>([])
   const [promptVariantPerformance, setPromptVariantPerformance] = useState<
-    Array<{ variant: string; avgScore: number; winRate: number; hallucinations: number; avgLatency: number }>
+    Array<{ variant: string; avgScore: number; winRate: number | null; hallucinations: number; avgLatency: number }>
   >([])
   const [costOverTime, setCostOverTime] = useState<
     Array<{ day: string; cost: number; comparisons: number }>
@@ -57,8 +59,12 @@ export function Dashboard() {
     totalComparisons: number
     totalCostUsd: number
     avgHallucinationRate: number
+    hallucinationChecked: number
     topModelId: string | null
     topElo: number | null
+    costSources: {api:number;estimated:number;unknown:number;legacy:number}
+    generationCalls: number
+    generationFailures: number
   } | null>(null)
 
   useEffect(() => {
@@ -81,21 +87,11 @@ export function Dashboard() {
     let cancelled = false
     ;(async () => {
       try {
-        const [mods, lb, cats, pvs, cost, ov] = await Promise.all([
-          api.models(),
-          api.analytics.leaderboard(),
-          api.analytics.categories(),
-          api.analytics.promptVariants(),
-          api.analytics.costOverTime(),
-          api.analytics.overview(),
-        ])
+        setLoading(true); setError(null)
+        const [mods, result] = await Promise.all([api.models(),api.analytics.scoped(origin)])
         if (cancelled) return
-        setModels(mods)
-        setLeaderboard(lb)
-        setCategoryStats(cats)
-        setPromptVariantPerformance(pvs)
-        setCostOverTime(cost)
-        setOverview(ov)
+        setModels(mods); setLeaderboard(result.leaderboard); setCategoryStats(result.categories)
+        setPromptVariantPerformance(result.variants); setCostOverTime(result.daily); setOverview(result.overview); setSnapshot(result)
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Błąd API')
       } finally {
@@ -105,7 +101,7 @@ export function Dashboard() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [origin])
 
   const modelName = (id: string) => models.find((m) => m.id === id)?.name ?? id
   const modelColor = (id: string) => models.find((m) => m.id === id)?.color ?? '#3b82f6'
@@ -126,23 +122,10 @@ export function Dashboard() {
     return <div className="p-6 text-arena-danger">{error ?? 'Brak danych'}</div>
   }
 
-  if (!leaderboard.length) {
-    return (
-      <div className="animate-fade-in space-y-4 p-6">
-        <h1 className="text-xl font-semibold text-arena-text">Dashboard i ranking</h1>
-        <p className="rounded-xl border border-arena-border bg-arena-card px-4 py-6 text-sm text-arena-muted">
-          Brak przetestowanych modeli. Uruchom pojedynek w Arenie albo{' '}
-          <span className="text-arena-text">Test uniwersalny</span> z sędzią LLM — ranking pokaże
-          tylko modele z realnymi ocenami.
-        </p>
-      </div>
-    )
-  }
-
   const top = leaderboard[0]
   const eloBars = leaderboard.map((e) => ({ name: shortName(e.modelId), elo: e.elo }))
   const categoryBars = categoryStats.map((c) => ({
-    category: categoryLabels[c.category],
+    category: categoryLabels[c.category] ?? c.category,
     score: Number(c.avgScore.toFixed(2)),
     hallucinations: c.hallucinations,
   }))
@@ -154,9 +137,10 @@ export function Dashboard() {
     for (const entry of top3) row[shortName(entry.modelId)] = entry.categoryScores[cat]
     return row
   })
+  const radarComplete = top3.length > 0 && radarData.every(row=>top3.every(entry=>typeof row[shortName(entry.modelId)] === 'number' && Number(row[shortName(entry.modelId)]) >= 1))
   const qualityBars = leaderboard.map((e) => ({
-    name: shortName(e.modelId).split(' ')[0],
-    hallucinations: Number((e.hallucinationRate * 100).toFixed(1)),
+    name: shortName(e.modelId),
+    hallucinations: e.hallucinationChecked ? Number((e.hallucinationRate * 100).toFixed(1)) : null,
     errors: Number((e.errorRate * 100).toFixed(1)),
   }))
 
@@ -177,7 +161,7 @@ export function Dashboard() {
             variant="outline"
             size="sm"
             onClick={() =>
-              void api.analytics.export().then((data) => exportJSON('modeleval-export.json', data))
+              exportJSON(`modeleval-${origin}.json`, snapshot)
             }
           >
             <Download className="h-3.5 w-3.5" />
@@ -188,8 +172,9 @@ export function Dashboard() {
             size="sm"
             onClick={() =>
               exportCSV(
-                'modeleval-leaderboard.csv',
+                `modeleval-leaderboard-${origin}.csv`,
                 leaderboard.map((e) => ({
+                  origin,
                   model: modelName(e.modelId),
                   elo: e.elo,
                   wins: e.wins,
@@ -210,21 +195,32 @@ export function Dashboard() {
         </div>
       </header>
 
+      <div className="rounded-xl border border-arena-border bg-arena-card p-4 text-sm text-arena-muted">
+        <label className="flex flex-wrap items-center gap-3">Pochodzenie danych
+          <select className="rounded-md border border-arena-border bg-arena-elevated p-2 text-arena-text" value={origin} onChange={e=>setOrigin(e.target.value as typeof origin)}>
+            <option value="live">Nowe badania (Live)</option><option value="demo">Snapshot demo</option><option value="legacy">Archiwalne</option><option value="all">Wszystkie (diagnostyka)</option>
+          </select>
+        </label>
+        <p className="mt-2">Nowe badania: od instalacji etapu 3B. Starsze dane nie są automatycznie uznawane za potwierdzone.</p>
+        <p className="mt-2">Źródło kosztów zapisanych odpowiedzi: API {overview.costSources.api}, szacunek {overview.costSources.estimated}, nieznane {overview.costSources.unknown}, historyczne {overview.costSources.legacy}.</p>
+        <p className="mt-1">Zarejestrowane wywołania modeli: {overview.generationCalls}, nieudane: {overview.generationFailures} (od 3B; bez sędziego i testów połączenia).</p>
+      </div>
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Porównania" value={overview.totalComparisons} hint="głosy w bazie" />
-        <Stat label="Lider Elo" value={shortName(top.modelId)} hint={`Elo ${top.elo}`} />
-        <Stat label="Koszt łącznie" value={formatUsd(overview.totalCostUsd)} hint="wszystkie modele" />
+        <Stat label="Lider Elo" value={top ? shortName(top.modelId) : "Brak danych"} hint={top ? `Elo ${top.elo}` : "Brak ocenionych par"} />
+        <Stat label="Koszt łącznie" value={formatUsd(overview.totalCostUsd)} hint="suma zapisanych kwot, nie rozliczenie API" />
         <Stat
-          label="Śr. halucynacje"
-          value={`${(overview.avgHallucinationRate * 100).toFixed(1)}%`}
-          hint="średnia między modelami"
+          label="Flagi halucynacji"
+          value={overview.hallucinationChecked ? `${(overview.avgHallucinationRate * 100).toFixed(1)}%` : "Brak danych"}
+          hint={`${overview.hallucinationChecked} odpowiedzi ocenionych przez sędziego`}
         />
       </div>
 
+      {!leaderboard.length && <p className="text-arena-muted text-sm">Brak ocenionych pojedynków w wybranym zbiorze.</p>}
       <Card className="overflow-hidden">
         <CardHeader
           title="Leaderboard"
-          subtitle="Ranking Elo · win rate · jakość ważona"
+          subtitle="Ranking Elo · udział punktów (remis = ½, bez obie złe) · W/L/T/B: wygrane, przegrane, remisy, obie złe"
           action={<Medal className="h-4 w-4 text-arena-warning" />}
         />
         <div className="overflow-x-auto">
@@ -234,9 +230,9 @@ export function Dashboard() {
                 <th className="px-5 py-3 font-medium">#</th>
                 <th className="px-3 py-3 font-medium">Model</th>
                 <th className="px-3 py-3 font-medium">Elo</th>
-                <th className="px-3 py-3 font-medium">W-L-T</th>
-                <th className="px-3 py-3 font-medium">Win%</th>
-                <th className="px-3 py-3 font-medium">Score</th>
+                <th className="px-3 py-3 font-medium">W-L-T-B</th>
+                <th className="px-3 py-3 font-medium">Wynik%</th>
+                <th className="px-3 py-3 font-medium">Ocena (n)</th>
                 <th className="px-3 py-3 font-medium">Latency</th>
                 <th className="px-3 py-3 font-medium">Koszt</th>
                 <th className="px-5 py-3 font-medium">Halluc.</th>
@@ -265,19 +261,19 @@ export function Dashboard() {
                   </td>
                   <td className="px-3 py-3 font-mono font-semibold text-arena-text">{e.elo}</td>
                   <td className="px-3 py-3 font-mono text-xs text-arena-muted">
-                    {e.wins}-{e.losses}-{e.ties}
+                    {e.wins}-{e.losses}-{e.ties}-{e.bothBad}
                   </td>
                   <td className="px-3 py-3 font-mono text-xs">
                     {(winRate(e.wins, e.losses, e.ties) * 100).toFixed(0)}%
                   </td>
-                  <td className="px-3 py-3 font-mono text-xs">{e.avgScore.toFixed(2)}</td>
+                  <td className="px-3 py-3 font-mono text-xs">{e.scoreCount ? `${e.avgScore.toFixed(2)} (${e.scoreCount})` : "—"}</td>
                   <td className="px-3 py-3 font-mono text-xs text-arena-muted">
                     {formatMs(e.avgLatencyMs)}
                   </td>
                   <td className="px-3 py-3 font-mono text-xs">{formatUsd(e.totalCostUsd)}</td>
                   <td className="px-5 py-3">
                     <Badge tone={e.hallucinationRate > 0.12 ? 'danger' : 'neutral'}>
-                      {(e.hallucinationRate * 100).toFixed(0)}%
+                      {e.hallucinationChecked ? `${(e.hallucinationRate * 100).toFixed(0)}%` : "—"}
                     </Badge>
                   </td>
                 </tr>
@@ -295,7 +291,7 @@ export function Dashboard() {
               <BarChart data={eloBars}>
                 <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" vertical={false} />
                 <XAxis dataKey="name" stroke={chartTheme.muted} fontSize={11} tickLine={false} />
-                <YAxis stroke={chartTheme.muted} fontSize={11} domain={[1000, 1350]} />
+                <YAxis stroke={chartTheme.muted} fontSize={11} domain={[0, 'auto']} />
                 <Tooltip contentStyle={tooltipStyle} />
                 <Bar dataKey="elo" fill={chartTheme.accent} radius={[6, 6, 0, 0]} />
               </BarChart>
@@ -306,7 +302,7 @@ export function Dashboard() {
         <Card>
           <CardHeader title="Radar — top 3 × kategorie" subtitle="Średni wynik rubryki 1–5" />
           <div className="h-72 p-4">
-            <ResponsiveContainer width="100%" height="100%">
+            {radarComplete ? <ResponsiveContainer width="100%" height="100%">
               <RadarChart data={radarData}>
                 <PolarGrid stroke={chartTheme.grid} />
                 <PolarAngleAxis dataKey="category" tick={{ fill: chartTheme.label, fontSize: 11 }} />
@@ -324,74 +320,70 @@ export function Dashboard() {
                 <Legend wrapperStyle={{ fontSize: 12 }} />
                 <Tooltip contentStyle={tooltipStyle} />
               </RadarChart>
-            </ResponsiveContainer>
+            </ResponsiveContainer> : <div className="flex h-full items-center justify-center p-4 text-center text-sm text-arena-muted">Brak ocen we wszystkich kategoriach dla czołowych modeli. Radar nie będzie zastępował braków zerami.</div>}
           </div>
         </Card>
 
         <Card>
-          <CardHeader title="Wyniki per kategoria" subtitle="Score i halucynacje" />
+          <CardHeader title="Wyniki per kategoria" subtitle="Średnia ocena rubryki (1–5)" />
           <div className="h-72 p-4">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={categoryBars}>
                 <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" vertical={false} />
                 <XAxis dataKey="category" stroke={chartTheme.muted} fontSize={10} tickLine={false} />
-                <YAxis stroke={chartTheme.muted} fontSize={11} />
+                <YAxis stroke={chartTheme.muted} fontSize={11} domain={[0,5]} ticks={[0,1,2,3,4,5]} />
                 <Tooltip contentStyle={tooltipStyle} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
                 <Bar dataKey="score" name="Avg score" fill={chartTheme.modelA} radius={[4, 4, 0, 0]} />
-                <Bar dataKey="hallucinations" name="Halucynacje" fill={chartTheme.danger} radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </Card>
 
         <Card>
-          <CardHeader title="Warianty promptów A/B/C" subtitle="Ablation study" />
+          <CardHeader title="Warianty promptów A/B/C" subtitle="Średnia ocen (nie jest to kontrolowane porównanie wariantów)" />
           <div className="h-72 p-4">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
-                data={promptVariantPerformance.map((p) => ({
-                  ...p,
-                  winRatePct: Number((p.winRate * 100).toFixed(0)),
-                }))}
+                data={promptVariantPerformance}
               >
                 <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" vertical={false} />
                 <XAxis dataKey="variant" stroke={chartTheme.muted} fontSize={12} />
-                <YAxis stroke={chartTheme.muted} fontSize={11} />
+                <YAxis stroke={chartTheme.muted} fontSize={11} domain={[0,5]} ticks={[0,1,2,3,4,5]} />
                 <Tooltip contentStyle={tooltipStyle} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
                 <Bar dataKey="avgScore" name="Avg score" fill={chartTheme.tie} radius={[4, 4, 0, 0]} />
-                <Bar dataKey="winRatePct" name="Win rate %" fill={chartTheme.success} radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </Card>
 
         <Card>
-          <CardHeader title="Koszt w czasie" subtitle="USD i liczba porównań" />
+          <CardHeader title="Koszt w czasie" subtitle="USD zapisanych wyników i liczba ocenionych par (UTC)" />
           <div className="h-72 p-4">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={costOverTime}>
                 <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" />
                 <XAxis dataKey="day" stroke={chartTheme.muted} fontSize={11} />
-                <YAxis stroke={chartTheme.muted} fontSize={11} />
+                <YAxis yAxisId="cost" stroke={chartTheme.warning} fontSize={11} />
+                <YAxis yAxisId="count" orientation="right" stroke={chartTheme.accent} fontSize={11} allowDecimals={false} />
                 <Tooltip contentStyle={tooltipStyle} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
-                <Line type="monotone" dataKey="cost" name="Koszt USD" stroke={chartTheme.warning} strokeWidth={2} />
-                <Line type="monotone" dataKey="comparisons" name="Porównania" stroke={chartTheme.accent} strokeWidth={2} />
+                <Line yAxisId="cost" type="monotone" dataKey="cost" name="Koszt USD" stroke={chartTheme.warning} strokeWidth={2} />
+                <Line yAxisId="count" type="monotone" dataKey="comparisons" name="Porównania" stroke={chartTheme.accent} strokeWidth={2} />
               </LineChart>
             </ResponsiveContainer>
           </div>
         </Card>
 
         <Card>
-          <CardHeader title="Błędy i halucynacje" subtitle="Metryki jakości (%)" />
+          <CardHeader title="Błędy i halucynacje" subtitle="Flagi sędziego i błędy zapisanych odpowiedzi (%) – nie obejmuje niezapisanych par" />
           <div className="h-72 p-4">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={qualityBars}>
                 <CartesianGrid stroke={chartTheme.grid} strokeDasharray="3 3" vertical={false} />
                 <XAxis dataKey="name" stroke={chartTheme.muted} fontSize={11} />
-                <YAxis stroke={chartTheme.muted} fontSize={11} />
+                <YAxis stroke={chartTheme.muted} fontSize={11} domain={[0,100]} />
                 <Tooltip contentStyle={tooltipStyle} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
                 <Bar dataKey="hallucinations" name="Halluc. %" fill={chartTheme.danger} radius={[4, 4, 0, 0]} />

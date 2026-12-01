@@ -141,6 +141,12 @@ export const api = {
       ),
   },
   analytics: {
+    scoped: (origin: 'live'|'demo'|'legacy'|'all') => request<{
+      leaderboard: LeaderboardEntry[]; categories: CategoryStat[];
+      variants: Array<{variant:string;avgScore:number;winRate:null;hallucinations:number;avgLatency:number}>;
+      daily: Array<{day:string;cost:number;comparisons:number}>;
+      overview: {totalComparisons:number;totalCostUsd:number;avgHallucinationRate:number;hallucinationChecked:number;topModelId:string|null;topElo:number|null;costSources:{api:number;estimated:number;unknown:number;legacy:number};generationCalls:number;generationFailures:number}
+    }>(`/api/analytics/scoped?origin=${origin}`),
     overview: () =>
       request<{
         pairs: number
@@ -148,6 +154,7 @@ export const api = {
         totalComparisons: number
         totalCostUsd: number
         avgHallucinationRate: number
+        hallucinationChecked: number
         topModelId: string | null
         topElo: number | null
       }>('/api/analytics/overview'),
@@ -158,7 +165,7 @@ export const api = {
         Array<{
           variant: string
           avgScore: number
-          winRate: number
+          winRate: number | null
           hallucinations: number
           avgLatency: number
         }>
