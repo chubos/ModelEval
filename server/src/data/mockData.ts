@@ -18,7 +18,7 @@ export const models: ModelInfo[] = [
   { id: 'openai/gpt-5-nano', name: 'GPT-5 Nano', provider: 'OpenAI', color: '#0d9488' },
   { id: 'openai/gpt-4o-mini', name: 'GPT-4o Mini', provider: 'OpenAI', color: '#10a37f' },
   { id: 'deepseek/deepseek-chat', name: 'DeepSeek V3', provider: 'DeepSeek', color: '#4e54c8' },
-  { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash', provider: 'Google', color: '#4285f4' },
+  { id: 'google/gemini-3.5-flash', name: 'Gemini 3.5 Flash', provider: 'Google', color: '#4285f4' },
   { id: 'mistralai/mistral-large-2512', name: 'Mistral Large 3', provider: 'Mistral', color: '#f5471a' },
   { id: 'meta-llama/llama-3.3-70b-instruct', name: 'Llama 3.3 70B', provider: 'Meta', color: '#1d4ed8' },
   { id: 'openai/gpt-4o', name: 'GPT-4o', provider: 'OpenAI', color: '#059669' },

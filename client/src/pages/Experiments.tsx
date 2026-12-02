@@ -62,7 +62,7 @@ export function Experiments() {
     modelAId: 'google/gemma-4-31b-it:free',
     modelBId: 'openai/gpt-4o-mini',
     promptVariant: 'B' as PromptVariantId,
-    judgeModel: 'google/gemini-2.5-flash',
+    judgeModel: 'google/gemini-3.5-flash',
     allTasks: true,
   })
   const navigate = useNavigate()

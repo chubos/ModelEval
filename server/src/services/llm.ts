@@ -33,6 +33,7 @@ const MODEL_PRICING: Record<string, { promptPer1M: number; completionPer1M: numb
   'openai/gpt-4o-mini': { promptPer1M: 0.15, completionPer1M: 0.6 },
   'deepseek/deepseek-chat': { promptPer1M: 0.26, completionPer1M: 1.03 },
   'google/gemini-2.5-flash': { promptPer1M: 0.3, completionPer1M: 2.5 },
+  'google/gemini-3.5-flash': { promptPer1M: 1.5, completionPer1M: 9.0 },
   'mistralai/mistral-large-2512': { promptPer1M: 0.5, completionPer1M: 1.5 },
   'meta-llama/llama-3.3-70b-instruct': { promptPer1M: 0.71, completionPer1M: 0.71 },
   'openai/gpt-4o': { promptPer1M: 2.5, completionPer1M: 10.0 },
@@ -49,8 +50,10 @@ export const MODEL_ALIASES: Record<string, string> = {
   'claude-3.5': 'anthropic/claude-sonnet-4.5',
   'claude-3.5-sonnet': 'anthropic/claude-sonnet-4.5',
   'anthropic/claude-3.5-sonnet': 'anthropic/claude-sonnet-4.5',
-  'gemini-1.5': 'google/gemini-2.5-flash',
-  'gemini-2.5-flash': 'google/gemini-2.5-flash',
+  'gemini-1.5': 'google/gemini-3.5-flash',
+  'gemini-2.5-flash': 'google/gemini-3.5-flash',
+  'google/gemini-2.5-flash': 'google/gemini-3.5-flash',
+  'gemini-3.5-flash': 'google/gemini-3.5-flash',
   'llama-3.1-70b': 'meta-llama/llama-3.3-70b-instruct',
   'mistral-large': 'mistralai/mistral-large-2512',
   'mistralai/mistral-large-2411': 'mistralai/mistral-large-2512',
@@ -259,7 +262,11 @@ export async function callLlmChat(
     }
     const content = stringValue(record(choice.message).content)
     if (!content) {
-      throw new Error(`Model ${model} zwrócił pustą odpowiedź (finish_reason: ${safeDetail(choice.finish_reason, apiKey)}).`)
+      const finish = safeDetail(choice.finish_reason, apiKey)
+      if (choice.finish_reason === 'length') {
+        throw new Error(`Model ${model} wyczerpał limit tokenów wyjściowych (finish_reason: length). Zwiększ maxTokens lub wybierz inny model.`)
+      }
+      throw new Error(`Model ${model} zwrócił pustą odpowiedź (finish_reason: ${finish}).`)
     }
     const usage = record(data.usage)
     const input = tokenCount(usage.prompt_tokens)

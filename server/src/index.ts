@@ -82,12 +82,9 @@ app.get('/api/config', (_req, res) => {
     hasApiKey: Boolean(apiKey),
     maskedKey: apiKey ? apiKey.length > 8 ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}` : '••••' : null,
     baseUrl: normalizeBaseUrl(),
-    defaultModelA: process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash',
+    defaultModelA: process.env.DEFAULT_MODEL_A || 'google/gemini-3.5-flash',
     defaultModelB: process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini',
-    defaultJudgeModel:
-      process.env.DEFAULT_JUDGE_MODEL ||
-      process.env.DEFAULT_MODEL_A ||
-      'google/gemini-2.5-flash',
+    defaultJudgeModel: process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-3.5-flash',
   })
 })
 
@@ -98,7 +95,7 @@ app.post('/api/llm/verify', async (req, res) => {
     baseUrl?: string
     model?: string
   }
-  const testModel = model || 'google/gemini-2.5-flash'
+  const testModel = model || 'google/gemini-3.5-flash'
   try {
     const result = await callLlmChat(
       [
@@ -418,8 +415,7 @@ app.post('/api/arena/:id/judge', async (req, res) => {
   }
 })
 
-function judgeErrorMessage(row: ArenaPairRow, error: unknown): string {
-  if (row.blind !== 0 && !row.vote) return 'Sędzia nie zwrócił prawidłowej oceny. Sprawdź ustawienia API i spróbuj ponownie.'
+function judgeErrorMessage(_row: ArenaPairRow, error: unknown): string {
   return error instanceof Error ? error.message : 'Sędzia nie zwrócił prawidłowej oceny.'
 }
 
@@ -468,7 +464,7 @@ app.post('/api/judge/universal', async (req, res) => {
     name?: string
     config?: { apiKey?: string; baseUrl?: string }
   }
-  const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash')
+  const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-3.5-flash')
   const modelBId = resolveModelName(body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini')
   if (!modelAId || !modelBId || modelAId === modelBId) {
     throw new BenchmarkInputError('Wybierz dwa różne modele do porównania.')
@@ -537,7 +533,7 @@ app.post('/api/arena/generate', async (req, res) => {
     res.status(400).json({ error: 'Identyfikatory modeli, zadania i eksperymentu muszą być niepustym tekstem.' })
     return
   }
-  const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash')
+  const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-3.5-flash')
   const modelBId = body.promptVariantB ? modelAId :
     resolveModelName(body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini')
   if (!body.promptVariantB && modelAId === modelBId) {
@@ -591,7 +587,7 @@ function prepareExperiment(id: string, options: RunOptions) {
   }, (benchmark ?? snapshotTasks(experiment.taskIds.length ? experiment.taskIds : ['task-001'])).tasks, {
     autoJudge: options.autoJudge === true,
     judgeModel: resolveModelName(experiment.judgeModel || options.judgeModel || config.judgeModel ||
-      process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-2.5-flash'),
+      process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-3.5-flash'),
     pairingMode: options.pairingMode === 'auto' ? undefined : options.pairingMode,
     baseUrl,
     knownPricing: ['openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'].includes(endpoint.hostname),

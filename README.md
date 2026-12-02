@@ -28,7 +28,7 @@ I uzupełnij klucz:
 ```env
 OPENROUTER_API_KEY=sk-or-v1-twoj-klucz-openrouter
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
-DEFAULT_MODEL_A=google/gemini-2.5-flash
+DEFAULT_MODEL_A=google/gemini-3.5-flash
 DEFAULT_MODEL_B=openai/gpt-4o-mini
 ```
 

@@ -209,7 +209,7 @@ export function Arena() {
   // Inicjalizacja modeli i ustawień
   const reloadSettings = () => {
     const stored = getStoredSettings()
-    setSelectedModelA(stored.modelA || 'google/gemini-2.5-flash')
+    setSelectedModelA(stored.modelA || 'google/gemini-3.5-flash')
     setSelectedModelB(stored.modelB || 'openai/gpt-4o-mini')
   }
 
@@ -577,7 +577,7 @@ export function Arena() {
                   type="text"
                   value={selectedModelA}
                   onChange={(e) => setSelectedModelA(e.target.value)}
-                  placeholder="google/gemini-2.5-flash"
+                  placeholder="google/gemini-3.5-flash"
                   className="w-48 rounded-lg border border-arena-border bg-arena-elevated px-2.5 py-1.5 font-mono text-xs text-arena-text outline-none focus:border-arena-accent"
                 />
               </label>

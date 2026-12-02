@@ -85,10 +85,20 @@ function isRubricReasons(value: unknown): value is RubricReasons {
   return RUBRIC_KEYS.every(key => isReason(record[key]))
 }
 
+function extractJsonObject(content: string): string {
+  const trimmed = content.trim()
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
+  if (fenced) return fenced[1].trim()
+  const start = trimmed.indexOf('{')
+  const end = trimmed.lastIndexOf('}')
+  if (start >= 0 && end > start) return trimmed.slice(start, end + 1)
+  return trimmed
+}
+
 export function parseJudgment(content: string) {
   let value: unknown
   try {
-    value = JSON.parse(content)
+    value = JSON.parse(extractJsonObject(content))
   } catch {
     throw new Error('Sędzia LLM nie zwrócił poprawnego JSON.')
   }
@@ -114,8 +124,7 @@ export async function judgePairwise(
   config: Omit<LlmRequestConfig, 'model'> & { judgeModel?: string; firstAnswer?: 'a' | 'b' },
 ): Promise<JudgeResult> {
   const judgeModel = resolveModelName(
-    config.judgeModel || process.env.DEFAULT_JUDGE_MODEL || process.env.DEFAULT_MODEL_A ||
-      'google/gemini-2.5-flash',
+    config.judgeModel || process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-3.5-flash',
   )
   const swap = config.firstAnswer === undefined ? randomInt(2) === 1 : config.firstAnswer === 'b'
   const ordered = swap ? { ...input, responseA: input.responseB, responseB: input.responseA } : input
@@ -125,7 +134,7 @@ export async function judgePairwise(
       { role: 'user', content: buildJudgeUserPrompt(ordered) },
     ],
     { apiKey: config.apiKey, baseUrl: config.baseUrl, model: judgeModel, temperature: 0,
-      maxTokens: config.maxTokens ?? 1800, maxAttempts: config.maxAttempts },
+      maxTokens: config.maxTokens ?? 2500, maxAttempts: config.maxAttempts },
   )
   if (completion.finishReason === 'length') throw new Error('Sędzia LLM przekroczył limit tokenów.')
   const result = parseJudgment(completion.content)

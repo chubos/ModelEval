@@ -39,7 +39,7 @@ const POPULAR_MODELS = [
   'openai/gpt-5-nano',
   'openai/gpt-4o-mini',
   'deepseek/deepseek-chat',
-  'google/gemini-2.5-flash',
+  'google/gemini-3.5-flash',
   'mistralai/mistral-large-2512',
   'meta-llama/llama-3.3-70b-instruct',
   'openai/gpt-4o',
@@ -234,7 +234,7 @@ function SettingsModalContent({ onClose }: { onClose: () => void }) {
                 type="text"
                 value={modelA}
                 onChange={(e) => setModelA(e.target.value)}
-                placeholder="google/gemini-2.5-flash"
+                placeholder="google/gemini-3.5-flash"
                 className="w-full rounded-xl border border-arena-border bg-arena-elevated px-3 py-2 font-mono text-xs text-arena-text outline-none focus:border-arena-accent"
               />
             </div>
