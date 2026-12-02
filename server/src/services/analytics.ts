@@ -29,7 +29,7 @@ function modelBucket() { return { ...bucket(), wins: 0, losses: 0, ties: 0, both
 function get<K, V>(map: Map<K, V>, key: K, create: () => V): V { let v = map.get(key); if (v === undefined) { v = create(); map.set(key, v) } return v }
 const validVote = (v: unknown) => ['a_wins', 'b_wins', 'tie', 'both_bad'].includes(String(v))
 const expected = (a: number, b: number) => 1 / (1 + 10 ** ((b - a) / 400))
-export function calculateAnalytics(rows: AnalyticsPair[], judgeCosts: JudgeCost[] = []) {
+export function calculateAnalytics(rows: AnalyticsPair[], judgeCosts: JudgeCost[] = [], useSelectedAssessment = false) {
   const models = new Map<string, ReturnType<typeof modelBucket>>()
   const categories = new Map<string, ReturnType<typeof bucket>>()
   const variants = new Map<string, ReturnType<typeof bucket>>()
@@ -38,17 +38,25 @@ export function calculateAnalytics(rows: AnalyticsPair[], judgeCosts: JudgeCost[
   const ordered = [...rows].sort((a,b) => (a.judged_at ?? '').localeCompare(b.judged_at ?? '') || a.id.localeCompare(b.id))
   for (const row of ordered) {
     const a = get(models, row.model_a_id, modelBucket), b = get(models, row.model_b_id, modelBucket)
-    const cat = get(categories, row.category, bucket), variant = get(variants, row.prompt_variant, bucket)
-    const day = get(daily, pairDay(row.id), () => ({cost: 0, comparisons: 0}))
-    const judged = validVote(row.vote) && !row.model_a_error && !row.model_b_error
-    if (judged) { cat.comparisons++; variant.comparisons++; day.comparisons++ }
+    const cat = get(categories, row.category, bucket)
+    const firstVariant = get(variants, row.prompt_variant, bucket)
+    const secondVariant = row.prompt_variant_b ? get(variants, row.prompt_variant_b, bucket) : firstVariant
+    const day = get(daily, row.generated_at?.slice(0, 10) ?? pairDay(row.id), () => ({cost: 0, comparisons: 0}))
+    const judged = validVote(row.vote) && !row.model_a_error && !row.model_b_error &&
+      (useSelectedAssessment || row.origin !== 'live' || row.vote_source === 'human')
+    if (judged) {
+      cat.comparisons++
+      firstVariant.comparisons++
+      if (firstVariant !== secondVariant) secondVariant.comparisons++
+      day.comparisons++
+    }
     for (const side of ['a','b'] as const) {
       const m = side === 'a' ? a : b
       const err = row[`model_${side}_error`]
       const cost = nonnegative(row[`model_${side}_cost_usd`]); m.cost += cost; day.cost += cost
       m.attempts++; if (err) { m.errors++; continue }
       const cb = get(m.categories, row.category, bucket)
-      for (const target of [m, cat, variant, cb]) {
+      for (const target of [m, cat, side === 'a' ? firstVariant : secondVariant, cb]) {
         target.latencySum += nonnegative(row[`model_${side}_latency_ms`]); target.latencyCount++
         if (judged) {
           const score = parseScore(row[`rubric_${side}`]); if (score !== null) { target.scoreSum += score; target.scoreCount++ }

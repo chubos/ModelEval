@@ -4,6 +4,11 @@ export type TaskCategory =
   | 'streszczanie'
   | 'instrukcje'
   | 'wiedza'
+  | 'matematyka'
+  | 'analiza_danych'
+  | 'tlumaczenia'
+  | 'kreatywnosc'
+  | 'inne'
 
 export type PromptVariantId = 'A' | 'B' | 'C'
 
@@ -47,6 +52,8 @@ export interface BenchmarkTask {
   category: TaskCategory
   criteria: string
   expectedElements: string[]
+  referenceAnswer?: string | null
+  version?: number
   difficulty: 1 | 2 | 3 | 4 | 5
 }
 
@@ -69,13 +76,43 @@ export interface ExperimentConfig {
   maxTokens: number
   trials: number
   taskIds: string[]
-  status: 'draft' | 'running' | 'completed'
+  status: 'draft' | ExperimentRun['status']
   createdAt: string
+  description?: string
+  benchmarkVersion?: string
+  promptVariants?: PromptVariantId[]
+  maxRequests?: number
+  maxCostUsd?: number | null
+  judgeModel?: string
+  run?: ExperimentRun | null
+}
+
+export interface ExperimentRun {
+  id: string
+  status: 'running' | 'completed' | 'cancelled' | 'interrupted' | 'limited' | 'failed'
+  startedAt: string
+  updatedAt: string
+  cancelRequested: boolean
+  benchmarkVersion: string
+  promptVersions: Partial<Record<PromptVariantId, number>>
+  totalSteps: number
+  stepsFinished: number
+  maxRequests: number
+  maxCostUsd: number | null
+  estimatedCostUsd: number | null
+  calls: number
+  knownCostUsd: number
+  unknownCosts: number
+  generated: number
+  judged: number
+  errors: Array<{ step: number; message: string }>
+  stopReason?: string
 }
 
 export type DataOrigin = 'demo' | 'legacy' | 'live'
 export interface GenerationMetadata {
   costSource: 'api' | 'estimated' | 'unknown'
+  promptVersion?: number
   usageKnown: boolean
   requestedModelId: string
   actualModelId: string | null
@@ -90,6 +127,7 @@ export interface GenerationMetadata {
   tokensOut: number | null
 }
 export interface ModelResponse {
+  prompt?: { variant: PromptVariantId; version: number | null; text: string }
   metadata?: GenerationMetadata | null
   hallucinationStatus?: 'flagged' | 'not_flagged' | 'unchecked' 
   modelId: string
@@ -107,14 +145,17 @@ export interface ArenaPair {
   generatedAt?: string | null
   id: string
   taskId: string
-  experimentId: string
+  experimentId?: string
   promptVariant: PromptVariantId
   promptText: string
-  modelA: ModelResponse
-  modelB: ModelResponse
-  /** Shuffled so UI never knows true identity until reveal */
-  leftIsA: boolean
+  comparisonKind: 'models' | 'prompts'
+  modelA: ModelResponse | { content: string; error?: string; modelId?: never }
+  modelB: ModelResponse | { content: string; error?: string; modelId?: never }
+  visibility: 'blind' | 'revealed' | 'open' | 'failed'
+  judgedByAi: boolean
   vote: VoteResult | null
+  voteSource?: 'human' | 'human_open' | 'historical' | null
+  judgeResult?: JudgeResultPayload | null
   rubricA: RubricScores | null
   rubricB: RubricScores | null
   judgedAt: string | null
@@ -165,12 +206,17 @@ export interface JudgeResultPayload {
   vote: VoteResult
   rubricA: RubricScores
   rubricB: RubricScores
+  reasonsA: Record<keyof RubricScores, string>
+  reasonsB: Record<keyof RubricScores, string>
   hallucinationA: boolean
   hallucinationB: boolean
   rationale: string
   judgeModel: string
+  judgePromptVersion: string
+  firstAnswer: 'a' | 'b'
   latencyMs: number
-  costUsd: number
+  costUsd: number | null
+  costSource: 'api' | 'estimated' | 'unknown'
 }
 
 export interface UniversalJudgePayload {
@@ -188,6 +234,7 @@ export interface UniversalJudgePayload {
 export interface GeneratePairPayload {
   promptText: string
   promptVariant?: PromptVariantId
+  promptVariantB?: PromptVariantId
   modelAId?: string
   modelBId?: string
   taskId?: string

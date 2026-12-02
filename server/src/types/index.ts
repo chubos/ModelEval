@@ -1,9 +1,16 @@
+import type { JudgeResult } from '../services/judge.ts'
+
 export type TaskCategory =
   | 'programowanie'
   | 'logika'
   | 'streszczanie'
   | 'instrukcje'
   | 'wiedza'
+  | 'matematyka'
+  | 'analiza_danych'
+  | 'tlumaczenia'
+  | 'kreatywnosc'
+  | 'inne'
 
 export type PromptVariantId = 'A' | 'B' | 'C'
 
@@ -47,6 +54,8 @@ export interface BenchmarkTask {
   category: TaskCategory
   criteria: string
   expectedElements: string[]
+  referenceAnswer?: string | null
+  version?: number
   difficulty: 1 | 2 | 3 | 4 | 5
 }
 
@@ -69,13 +78,22 @@ export interface ExperimentConfig {
   maxTokens: number
   trials: number
   taskIds: string[]
-  status: 'draft' | 'running' | 'completed'
+  status: 'draft' | RunStatus
   createdAt: string
+  description?: string
+  benchmarkVersion?: string
+  promptVariants?: PromptVariantId[]
+  maxRequests?: number
+  maxCostUsd?: number | null
+  judgeModel?: string
 }
+
+export type RunStatus = 'running' | 'completed' | 'cancelled' | 'interrupted' | 'limited' | 'failed'
 
 export type DataOrigin = 'demo' | 'legacy' | 'live'
 export interface GenerationMetadata {
   costSource: 'api' | 'estimated' | 'unknown'
+  promptVersion?: number
   usageKnown: boolean
   requestedModelId: string
   actualModelId: string | null
@@ -90,6 +108,7 @@ export interface GenerationMetadata {
   tokensOut: number | null
 }
 export interface ModelResponse {
+  prompt?: { variant: PromptVariantId; version: number | null; text: string }
   metadata?: GenerationMetadata | null
   hallucinationStatus?: 'flagged' | 'not_flagged' | 'unchecked' 
   modelId: string
@@ -115,6 +134,8 @@ export interface ArenaPair {
   /** Shuffled so UI never knows true identity until reveal */
   leftIsA: boolean
   vote: VoteResult | null
+  voteSource?: 'human' | 'human_open' | 'historical' | null
+  judgeResult?: JudgeResult | null
   rubricA: RubricScores | null
   rubricB: RubricScores | null
   judgedAt: string | null

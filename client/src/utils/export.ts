@@ -12,19 +12,22 @@ export function exportJSON(filename: string, data: unknown) {
   downloadBlob(filename, JSON.stringify(data, null, 2), 'application/json')
 }
 
-export function exportCSV(filename: string, rows: Record<string, unknown>[]) {
+export function exportCSV(filename: string, rows: Record<string, unknown>[], reversible = false) {
   if (rows.length === 0) {
     downloadBlob(filename, '', 'text/csv')
     return
   }
   const keys = Object.keys(rows[0])
   const escape = (v: unknown) => {
-    const s = v == null ? '' : String(v)
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
+    const text = v == null ? '' : String(v)
+    const needsPrefix = typeof v === 'string' &&
+      (/^(?:[\t\r\n]|\s*[=+@-])/.test(text) || (reversible && text.startsWith("'")))
+    const safeText = needsPrefix ? `'${text}` : text
+    return /[",\r\n]/.test(safeText) ? `"${safeText.replace(/"/g, '""')}"` : safeText
   }
   const lines = [
-    keys.join(','),
-    ...rows.map((row) => keys.map((k) => escape(row[k])).join(',')),
+    [...keys, ...(reversible ? ['csvEscape'] : [])].join(','),
+    ...rows.map((row) => [...keys.map((k) => escape(row[k])), ...(reversible ? ['apostrophe-v1'] : [])].join(',')),
   ]
   downloadBlob(filename, lines.join('\n'), 'text/csv')
 }

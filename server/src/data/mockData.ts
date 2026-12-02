@@ -147,6 +147,60 @@ export const benchmarkTasks: BenchmarkTask[] = [
   },
 ]
 
+export const supplementaryTasks: BenchmarkTask[] = [
+  {
+    id: 'task-math-01', title: 'Równanie kwadratowe', category: 'matematyka', difficulty: 2,
+    content: 'Rozwiąż w liczbach rzeczywistych równanie x² − 5x + 6 = 0. Podaj oba rozwiązania i krótkie uzasadnienie.',
+    criteria: 'Poprawne oba pierwiastki i prawidłowe uzasadnienie, np. przez rozkład wielomianu.',
+    referenceAnswer: '(x − 2)(x − 3) = 0, więc x = 2 lub x = 3.',
+    expectedElements: ['x = 2', 'x = 3', 'Uzasadnienie kompletności rozwiązań'],
+  },
+  {
+    id: 'task-data-01', title: 'Zwroty a przychód', category: 'analiza_danych', difficulty: 3,
+    content: 'Dane (produkt, sprzedane, zwrócone, cena w PLN): (X, 10, 2, 20), (Y, 8, 1, 25). Oblicz przychód netto każdego produktu po odjęciu zwrotów, wskaż wyższy wynik i różnicę w PLN.',
+    criteria: 'Odejmij zwroty, zanim pomnożysz przez cenę. Podaj jednostkę i wskaż właściwy produkt.',
+    referenceAnswer: 'X: (10 − 2) × 20 = 160 PLN. Y: (8 − 1) × 25 = 175 PLN. Y uzyskał o 15 PLN więcej.',
+    expectedElements: ['160 PLN', '175 PLN', 'Różnica 15 PLN na korzyść Y'],
+  },
+  {
+    id: 'task-translation-01', title: 'Wiadomość po angielsku', category: 'tlumaczenia', difficulty: 2,
+    content: 'Przetłumacz na angielski wiadomość: „Dziękuję za przesłanie dokumentów. Czy mogą Państwo potwierdzić termin spotkania do piątku?” Zachowaj uprzejmy, formalny ton.',
+    criteria: 'Zachowanie podziękowania i prośby o potwierdzenie do piątku. Naturalny, formalny angielski.',
+    referenceAnswer: 'Thank you for sending the documents. Could you please confirm the meeting date by Friday?',
+    expectedElements: ['Podziękowanie', 'Prośba o potwierdzenie terminu', 'Znaczenie „do piątku”'],
+  },
+  {
+    id: 'task-creative-01', title: 'Miniatura literacka', category: 'kreatywnosc', difficulty: 3,
+    content: 'Napisz po polsku historię o pierwszym deszczu po długiej suszy w trzech zdaniach. Narratorem ma być przedmiot. Ostatnie zdanie powinno zmienić interpretację wcześniejszych dwóch.',
+    criteria: 'Spójna perspektywa przedmiotu, dokładnie trzy zdania, nieoczywiste i sensowne zakończenie.',
+    expectedElements: ['Narrator będący przedmiotem', 'Trzy zdania', 'Zwrot wynikający z treści'],
+  },
+]
+
+export const supersededPromptTemplates = {
+  B: `Jesteś ekspertem ocenianym w benchmarku jakości odpowiedzi.
+
+Ograniczenia:
+- Nie wymyślaj faktów; jeśli nie wiesz, napisz „niepewne”.
+- Unikaj zbędnego wstępu i podsumowań marketingowych.
+- Max 350 słów, chyba że zadanie wymaga kodu.
+
+Zadanie:
+{{task}}`,
+  C: `Wykonaj zadanie według etapów:
+
+1. Zrozumienie — 1–2 zdania: co jest wymagane.
+2. Rozwiązanie — właściwa treść / kod.
+3. Weryfikacja — checklist zgodności z kryteriami.
+4. Format — użyj nagłówków: ## Zrozumienie, ## Rozwiązanie, ## Weryfikacja.
+
+Zadanie:
+{{task}}
+
+Kryteria poprawności:
+{{criteria}}`,
+}
+
 export const promptVariants: PromptVariant[] = [
   {
     id: 'A',
@@ -162,39 +216,35 @@ Odpowiedz zwięźle i precyzyjnie.`,
   {
     id: 'B',
     name: 'Wariant B — kontekst i ograniczenia',
-    description: 'Dodaje rolę, ograniczenia długości i zakazy.',
-    template: `Jesteś ekspertem ocenianym w benchmarku jakości odpowiedzi.
+    description: 'Rola eksperta, priorytet instrukcji zadania i jawna niepewność.',
+    template: `Odpowiedz jako ekspert w dziedzinie zadania.
 
 Ograniczenia:
-- Nie wymyślaj faktów; jeśli nie wiesz, napisz „niepewne”.
-- Unikaj zbędnego wstępu i podsumowań marketingowych.
-- Max 350 słów, chyba że zadanie wymaga kodu.
+- Zachowaj dokładnie format, język i zakres wymagane w zadaniu.
+- Zgłoś istotną niepewność zamiast dopowiadać fakty, jeśli format zadania na to pozwala.
+- Pomiń zbędny wstęp i zakończenie.
 
 Zadanie:
 {{task}}`,
-    version: 5,
-    updatedAt: '2026-11-01T09:10:00Z',
-    changelog: 'v5: dodano limit słów i zasadę niepewności.',
+    version: 6,
+    updatedAt: '2026-12-02T00:00:00Z',
+    changelog: 'v6: wymagania zadania mają pierwszeństwo przed ogólnym limitem i stylem.',
   },
   {
     id: 'C',
     name: 'Wariant C — ustrukturyzowany',
-    description: 'Definiuje etapy pracy i format odpowiedzi.',
-    template: `Wykonaj zadanie według etapów:
-
-1. Zrozumienie — 1–2 zdania: co jest wymagane.
-2. Rozwiązanie — właściwa treść / kod.
-3. Weryfikacja — checklist zgodności z kryteriami.
-4. Format — użyj nagłówków: ## Zrozumienie, ## Rozwiązanie, ## Weryfikacja.
+    description: 'Przykład samokontroli i weryfikacja zgodności przed zwróceniem odpowiedzi.',
+    template: `Rozwiąż zadanie. Przed odpowiedzią sprawdź, czy wynik spełnia polecenie.
+Jeśli zadanie zawiera obliczenia lub twierdzenia, sprawdź je na podstawie dostępnych danych.
+Jeśli wymaga określonej struktury, sprawdź liczbę elementów, typy i obecność zbędnego tekstu.
+Przykład kontroli formatu: przy poleceniu „zwróć samą liczbę” zwróć zapis liczbowy, bez jednostki i komentarza.
+Zwróć wyłącznie rezultat w formacie wymaganym przez zadanie.
 
 Zadanie:
-{{task}}
-
-Kryteria poprawności:
-{{criteria}}`,
-    version: 4,
-    updatedAt: '2026-11-02T16:45:00Z',
-    changelog: 'v4: wymuszono nagłówki markdown i checklistę.',
+{{task}}`,
+    version: 5,
+    updatedAt: '2026-12-02T00:00:00Z',
+    changelog: 'v5: dodano przykład samokontroli i usunięto kryteria przeznaczone dla sędziego.',
   },
 ]
 

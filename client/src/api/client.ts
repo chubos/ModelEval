@@ -3,8 +3,8 @@ import type {
   BenchmarkTask,
   CategoryStat,
   ExperimentConfig,
+  ExperimentRun,
   GeneratePairPayload,
-  JudgeResultPayload,
   LeaderboardEntry,
   ModelInfo,
   PromptVariant,
@@ -33,6 +33,11 @@ export const api = {
   models: () => request<ModelInfo[]>('/api/models'),
   tasks: {
     list: () => request<BenchmarkTask[]>('/api/tasks'),
+    benchmark: () => request<{ version: string; tasks: BenchmarkTask[] }>('/api/benchmark'),
+    import: (format: 'csv' | 'json', text: string) =>
+      request<{ version: string; tasks: BenchmarkTask[]; imported: number; skipped: number }>('/api/benchmark/import', {
+        method: 'POST', body: JSON.stringify({ format, text }),
+      }),
     create: (task: Partial<BenchmarkTask>) =>
       request<BenchmarkTask>('/api/tasks', { method: 'POST', body: JSON.stringify(task) }),
     update: (id: string, task: Partial<BenchmarkTask>) =>
@@ -59,16 +64,26 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify(data),
       }),
+    history: (id: string) => request<ExperimentRun[]>(`/api/experiments/${id}/runs`),
+    cancel: (id: string) => request<ExperimentRun>(`/api/experiments/${id}/cancel`, {
+      method: 'POST', body: '{}',
+    }),
+    preview: (id: string, payload: { autoJudge: boolean; judgeModel: string; config: { baseUrl?: string } }) =>
+      request<{ pairs: number; requests: number; estimatedCostUsd: number | null; maxRequests: number; maxCostUsd: number | null }>(
+        `/api/experiments/${id}/preview`, { method: 'POST', body: JSON.stringify(payload) },
+      ),
     run: (
       id: string,
       payload?: {
         autoJudge?: boolean
+        resumeRunId?: string
         judgeModel?: string
         config?: { apiKey?: string; baseUrl?: string; judgeModel?: string }
       },
     ) =>
       request<{
         experiment: ExperimentConfig
+        run: ExperimentRun
         pairsCreated: ArenaPair[]
         judgedCount?: number
         pairingMode?: 'full' | 'circle'
@@ -98,7 +113,7 @@ export const api = {
       id: string,
       payload?: { config?: { apiKey?: string; baseUrl?: string; judgeModel?: string } },
     ) =>
-      request<{ pair: ArenaPair; judgment: JudgeResultPayload }>(`/api/arena/${id}/judge`, {
+      request<{ pair: ArenaPair }>(`/api/arena/${id}/judge`, {
         method: 'POST',
         body: JSON.stringify(payload ?? {}),
       }),
@@ -109,7 +124,7 @@ export const api = {
       request<{
         judgedCount: number
         errorCount: number
-        results: Array<{ pair: ArenaPair; judgment: JudgeResultPayload }>
+        results: Array<{ pair: ArenaPair }>
         errors: Array<{ pairId: string; error: string }>
       }>('/api/arena/judge-pending', {
         method: 'POST',
@@ -123,8 +138,8 @@ export const api = {
         experiment: ExperimentConfig
         judgedCount: number
         errorCount: number
-        results: Array<{ pair: ArenaPair; judgment: JudgeResultPayload }>
-        errors: Array<{ taskId: string; error: string }>
+        results: Array<{ pair: ArenaPair }>
+        errors: Array<{ step: number; message: string }>
       }>('/api/judge/universal', {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -141,12 +156,31 @@ export const api = {
       ),
   },
   analytics: {
-    scoped: (origin: 'live'|'demo'|'legacy'|'all') => request<{
-      leaderboard: LeaderboardEntry[]; categories: CategoryStat[];
-      variants: Array<{variant:string;avgScore:number;winRate:null;hallucinations:number;avgLatency:number}>;
-      daily: Array<{day:string;cost:number;comparisons:number}>;
-      overview: {totalComparisons:number;totalCostUsd:number;avgHallucinationRate:number;hallucinationChecked:number;topModelId:string|null;topElo:number|null;costSources:{api:number;estimated:number;unknown:number;legacy:number};generationCalls:number;generationFailures:number}
-    }>(`/api/analytics/scoped?origin=${origin}`),
+    scoped: (origin: 'live' | 'demo' | 'legacy' | 'all', filters: Record<string, string> = {}) => request<{
+      leaderboard: LeaderboardEntry[]
+      categories: CategoryStat[]
+      variants: Array<{ variant: string; avgScore: number }>
+      controlledVariants: Array<{ variant: string; wins: number; losses: number; ties: number; bothBad: number }>
+      daily: Array<{ day: string; cost: number | null; comparisons: number }>
+      overview: {
+        totalComparisons: number; totalCostUsd: number | null; avgHallucinationRate: number | null
+        reportedCostUsd: number | null; estimatedCostUsd: number | null
+        judgeReportedCostUsd: number | null; judgeEstimatedCostUsd: number | null
+        hallucinationChecked: number; hallucinationFlagged: number; hallucinationUnchecked: number
+        costSources: { api: number; estimated: number; unknown: number; legacy: number }
+        generationCalls: number; generationFailures: number
+      }
+      operations: Array<{
+        modelId: string; meanMs: number | null; medianMs: number | null; latencySamples: number
+        tokens: number | null; tokenSamples: number; reportedCostUsd: number | null
+      }>
+      rubric: Array<{ key: string; label: string; mean: number | null; n: number }>
+      agreement: { matches: number; pairs: number }
+      judgeBias: {
+        firstWins: number; decisive: number; selfWins: number; selfSamples: number; longerWins: number; longerSamples: number
+        orderTrials: number; orderChanges: number
+      }
+    }>(`/api/analytics/scoped?${new URLSearchParams({ origin, ...filters })}`),
     overview: () =>
       request<{
         pairs: number

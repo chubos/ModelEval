@@ -1,4 +1,63 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+.response-markdown {
+  overflow-wrap: anywhere;
+}
+
+.response-markdown > * + * {
+  margin-block-start: 0.9em;
+}
+
+.response-markdown :is(h1, h2, h3, h4, h5, h6) {
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.response-markdown h1 { font-size: 1.4em; }
+.response-markdown h2 { font-size: 1.25em; }
+.response-markdown h3 { font-size: 1.1em; }
+.response-markdown p { white-space: pre-line; }
+
+.response-markdown :is(ul, ol) { padding-inline-start: 1.5em; }
+.response-markdown ul { list-style: disc; }
+.response-markdown ol { list-style: decimal; }
+.response-markdown li + li { margin-block-start: 0.3em; }
+
+.response-markdown a {
+  color: var(--arena-accent);
+  text-decoration: underline;
+}
+
+.response-markdown blockquote {
+  border-inline-start: 3px solid var(--arena-border);
+  color: var(--arena-muted);
+  padding-inline-start: 0.8em;
+}
+
+.response-markdown :is(pre, :not(pre) > code) {
+  background: var(--arena-elevated);
+  border-radius: 0.45rem;
+}
+
+.response-markdown :not(pre) > code { padding: 0.1em 0.3em; }
+.response-markdown pre { padding: 0.8em; }
+
+.response-markdown :is(pre, .response-table, .katex-display) {
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overflow-wrap: normal;
+}
+
+.response-markdown table { min-inline-size: 100%; }
+.response-markdown :is(th, td) {
+  border: 1px solid var(--arena-border);
+  padding: 0.45em 0.7em;
+}
+
+.response-markdown th { background: var(--arena-elevated); }
+.response-markdown .katex-display { padding-block: 0.3em; }
+.response-markdown .katex-error { font-family: var(--font-mono); }
 
 /* Tokeny kolorów — dark (domyślny) */
 :root,

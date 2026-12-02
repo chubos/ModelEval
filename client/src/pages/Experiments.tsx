@@ -14,7 +14,7 @@ import {
   Swords,
 } from 'lucide-react'
 import { api } from '../api/client'
-import type { ExperimentConfig, ModelInfo, PromptVariant, PromptVariantId, BenchmarkTask } from '../types'
+import type { ExperimentConfig, ExperimentRun, ModelInfo, PromptVariant, PromptVariantId, BenchmarkTask } from '../types'
 import { Badge, Button, Card, CardHeader } from '../components/ui'
 import { cn } from '../utils/cn'
 import { getStoredSettings } from '../utils/settings'
@@ -24,6 +24,10 @@ const statusMeta = {
   draft: { label: 'Szkic', tone: 'neutral' as const, icon: CircleDashed },
   running: { label: 'W toku', tone: 'warning' as const, icon: Clock3 },
   completed: { label: 'Ukończony', tone: 'success' as const, icon: CheckCircle2 },
+  cancelled: { label: 'Anulowany', tone: 'warning' as const, icon: CircleDashed },
+  interrupted: { label: 'Przerwany', tone: 'warning' as const, icon: AlertCircle },
+  limited: { label: 'Zatrzymany przez limit', tone: 'warning' as const, icon: AlertCircle },
+  failed: { label: 'Błąd', tone: 'danger' as const, icon: AlertCircle },
 }
 
 export function Experiments() {
@@ -37,17 +41,22 @@ export function Experiments() {
   const [editingTemplate, setEditingTemplate] = useState('')
   const [form, setForm] = useState({
     name: '',
+    description: '',
     modelIds: ['google/gemma-4-31b-it:free', 'openai/gpt-4o-mini'] as string[],
-    promptVariant: 'B' as PromptVariantId,
+    promptVariants: ['B'] as PromptVariantId[],
     temperature: 0.2,
     maxTokens: 1024,
     trials: 1,
     taskIds: ['task-001', 'task-007'] as string[],
+    judgeModel: '',
+    maxRequests: 100,
+    maxCostUsd: '',
   })
   const [runningExpId, setRunningExpId] = useState<string | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
   const [runSuccess, setRunSuccess] = useState<string | null>(null)
-  const [autoJudge, setAutoJudge] = useState(true)
+  const [history, setHistory] = useState<Record<string, ExperimentRun[]>>({})
+  const [autoJudge, setAutoJudge] = useState(false)
   const [universalRunning, setUniversalRunning] = useState(false)
   const [universalForm, setUniversalForm] = useState({
     modelAId: 'google/gemma-4-31b-it:free',
@@ -57,6 +66,21 @@ export function Experiments() {
     allTasks: true,
   })
   const navigate = useNavigate()
+  const hasRunningExperiment = runningExpId !== null || experiments.some(exp => exp.status === 'running')
+
+  useEffect(() => {
+    if (!hasRunningExperiment) return
+    let active = true
+    const timer = window.setInterval(() => {
+      void api.experiments.list().then(list => {
+        if (active) setExperiments(list)
+      }).catch(() => undefined)
+    }, 1000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [hasRunningExperiment])
 
   useEffect(() => {
     let cancelled = false
@@ -139,8 +163,13 @@ export function Experiments() {
   }
 
   const saveVariant = async () => {
-    const updated = await api.prompts.update(selectedVariant, { template: editingTemplate })
-    setVariants((prev) => prev.map((v) => (v.id === updated.id ? updated : v)))
+    setRunError(null)
+    try {
+      const updated = await api.prompts.update(selectedVariant, { template: editingTemplate })
+      setVariants((prev) => prev.map((v) => (v.id === updated.id ? updated : v)))
+    } catch (issue) {
+      setRunError(issue instanceof Error ? issue.message : 'Błąd zapisu promptu.')
+    }
   }
 
   const toggleModel = (id: string) => {
@@ -162,21 +191,19 @@ export function Experiments() {
   }
 
   const createExperiment = async () => {
-    if (!form.name.trim() || form.modelIds.length < 2 || form.taskIds.length === 0) return
-    const exp = await api.experiments.create({
-      name: form.name.trim(),
-      modelIds: form.modelIds,
-      promptVariant: form.promptVariant,
-      temperature: form.temperature,
-      maxTokens: form.maxTokens,
-      trials: form.trials,
-      taskIds: form.taskIds,
-    })
-    setExperiments((prev) => [exp, ...prev])
-    setForm((f) => ({ ...f, name: '' }))
+    setRunError(null)
+    try {
+      const exp = await api.experiments.create({
+        ...form, name: form.name.trim(), maxCostUsd: form.maxCostUsd === '' ? null : Number(form.maxCostUsd),
+      })
+      setExperiments((prev) => [exp, ...prev])
+      setForm((f) => ({ ...f, name: '', description: '' }))
+    } catch (issue) {
+      setRunError(issue instanceof Error ? issue.message : 'Błąd tworzenia eksperymentu.')
+    }
   }
 
-  const handleRunExperiment = async (expId: string) => {
+  const handleRunExperiment = async (expId: string, resumeRunId?: string) => {
     const stored = getStoredSettings()
     setRunningExpId(expId)
     setRunError(null)
@@ -184,6 +211,7 @@ export function Experiments() {
     try {
       const res = await api.experiments.run(expId, {
         autoJudge,
+        resumeRunId,
         judgeModel: universalForm.judgeModel,
         config: {
           apiKey: stored.apiKey || undefined,
@@ -192,21 +220,43 @@ export function Experiments() {
         },
       })
       setExperiments((prev) => prev.map((e) => (e.id === res.experiment.id ? res.experiment : e)))
-      const judged = res.judgedCount ?? 0
-      const pairing =
-        res.pairingMode === 'circle'
-          ? 'okrężne (każdy model z sąsiadem)'
-          : 'pełny round-robin'
-      setRunSuccess(
-        autoJudge
-          ? `Ukończono! ${res.pairsCreated.length} par (${res.modelCount ?? '?'} modeli, ${pairing}), sędzia ocenił ${judged}.` +
-              (res.errorCount ? ` Błędy: ${res.errorCount}.` : '')
-          : `Ukończono! ${res.pairsCreated.length} par (${pairing}).`,
-      )
+      setRunSuccess(`${statusMeta[res.run.status].label}. Zapisano ${res.run.generated} par, ocen AI ${res.run.judged}, błędów ${res.run.errors.length}.`)
     } catch (err: unknown) {
       setRunError(err instanceof Error ? err.message : String(err))
     } finally {
       setRunningExpId(null)
+    }
+  }
+
+  const requestCancel = async (id: string) => {
+    try {
+      const run = await api.experiments.cancel(id)
+      setExperiments(prev => prev.map(exp => exp.id === id ? { ...exp, run } : exp))
+    } catch (issue) {
+      setRunError(issue instanceof Error ? issue.message : 'Błąd anulowania.')
+    }
+  }
+
+  const showHistory = async (id: string) => {
+    try {
+      const runs = await api.experiments.history(id)
+      setHistory(prev => ({ ...prev, [id]: runs }))
+    } catch (issue) {
+      setRunError(issue instanceof Error ? issue.message : 'Błąd odczytu historii.')
+    }
+  }
+
+  const previewExperiment = async (id: string) => {
+    setRunError(null)
+    setRunSuccess(null)
+    try {
+      const plan = await api.experiments.preview(id, {
+        autoJudge, judgeModel: universalForm.judgeModel, config: { baseUrl: getStoredSettings().baseUrl || undefined },
+      })
+      const cost = plan.estimatedCostUsd === null ? 'koszt nieznany' : `szacunkowo ${plan.estimatedCostUsd.toFixed(5)} USD`
+      setRunSuccess(`Plan obejmuje ${plan.pairs} par i maksymalnie ${plan.requests} zapytań (limit ${plan.maxRequests}), ${cost}.`)
+    } catch (issue) {
+      setRunError(issue instanceof Error ? issue.message : 'Błąd szacowania.')
     }
   }
 
@@ -230,7 +280,7 @@ export function Experiments() {
       setExperiments((prev) => [res.experiment, ...prev])
       setRunSuccess(
         `Test uniwersalny: oceniono ${res.judgedCount}/${res.judgedCount + res.errorCount} zadań. ` +
-          (res.errorCount ? `Błędy: ${res.errorCount}.` : 'Leaderboard zaktualizowany.'),
+          (res.errorCount ? `Błędy: ${res.errorCount}.` : 'Oceny AI zapisano w eksperymencie.'),
       )
     } catch (err: unknown) {
       setRunError(err instanceof Error ? err.message : String(err))
@@ -363,6 +413,13 @@ export function Experiments() {
                 }
                 className="accent-blue-500"
               />
+              <textarea
+                aria-label="Opis eksperymentu"
+                placeholder="Opis eksperymentu"
+                value={form.description}
+                onChange={e => setForm({ ...form, description: e.target.value })}
+                className="mt-2 w-full rounded-lg border border-arena-border bg-arena-elevated px-3 py-2 text-sm text-arena-text"
+              />
               Wszystkie zadania ({tasks.length})
             </label>
             <Button
@@ -404,7 +461,7 @@ export function Experiments() {
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs text-arena-muted">Modele (min. 2)</label>
+              <label className="mb-1.5 block text-xs text-arena-muted">Modele (jeden do porównania wariantów)</label>
               <div className="flex flex-wrap gap-2">
                 {modelOptions.map((m) => {
                   const on = form.modelIds.includes(m.id)
@@ -438,18 +495,19 @@ export function Experiments() {
 
             <div className="grid grid-cols-3 gap-3">
               <div>
-                <label className="mb-1.5 block text-xs text-arena-muted">Wariant</label>
-                <select
-                  value={form.promptVariant}
-                  onChange={(e) =>
-                    setForm({ ...form, promptVariant: e.target.value as PromptVariantId })
-                  }
-                  className="w-full rounded-lg border border-arena-border bg-arena-elevated px-2 py-2 text-sm text-arena-text outline-none focus:border-arena-accent"
-                >
-                  <option value="A">A — podstawowy</option>
-                  <option value="B">B — kontekst</option>
-                  <option value="C">C — struktura</option>
-                </select>
+                <span className="mb-1.5 block text-xs text-arena-muted">Warianty</span>
+                <div className="flex flex-wrap gap-1">
+                  {(['A', 'B', 'C'] as const).map(variant => (
+                    <label className="flex gap-0.5 text-xs text-arena-muted" key={variant}>
+                      <input type="checkbox" checked={form.promptVariants.includes(variant)} onChange={e => {
+                        const checked = e.target.checked
+                        setForm(previous => ({ ...previous, promptVariants: checked
+                          ? [...previous.promptVariants, variant] : previous.promptVariants.filter(item => item !== variant) }))
+                      }} />
+                      {variant}
+                    </label>
+                  ))}
+                </div>
               </div>
               <div>
                 <label className="mb-1.5 block text-xs text-arena-muted">Temperature</label>
@@ -474,6 +532,27 @@ export function Experiments() {
                   className="w-full rounded-lg border border-arena-border bg-arena-elevated px-2 py-2 font-mono text-sm text-arena-text outline-none focus:border-arena-accent"
                 />
               </div>
+            </div>
+
+            <div className="grid gap-2 sm:grid-cols-2">
+              <label className="block text-xs text-arena-muted">
+                Limit zapytań
+                <input type="number" min={1} max={1500} value={form.maxRequests}
+                  onChange={e => setForm({ ...form, maxRequests: Number(e.target.value) })}
+                  className="mt-1 w-full rounded-lg border border-arena-border bg-arena-elevated p-2 text-arena-text" />
+              </label>
+              <label className="block text-xs text-arena-muted">
+                Budżet USD (opcjonalny)
+                <input type="number" min={0} step="any" value={form.maxCostUsd}
+                  onChange={e => setForm({ ...form, maxCostUsd: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-arena-border bg-arena-elevated p-2 text-arena-text" />
+              </label>
+              <label className="block text-xs text-arena-muted sm:col-span-2">
+                Model sędziego
+                <input value={form.judgeModel} onChange={e => setForm({ ...form, judgeModel: e.target.value })}
+                  placeholder={universalForm.judgeModel}
+                  className="mt-1 w-full rounded-lg border border-arena-border bg-arena-elevated p-2 text-arena-text" />
+              </label>
             </div>
 
             <div>
@@ -512,7 +591,10 @@ export function Experiments() {
               </div>
             </div>
 
-            <Button className="w-full" onClick={() => void createExperiment()}>
+            <Button className="w-full"
+              disabled={!form.name.trim() || !form.taskIds.length || !form.promptVariants.length ||
+                !form.modelIds.length || (form.modelIds.length === 1 && form.promptVariants.length < 2)}
+              onClick={() => void createExperiment()}>
               <Plus className="h-4 w-4" />
               Utwórz eksperyment
             </Button>
@@ -532,7 +614,7 @@ export function Experiments() {
                     onChange={(e) => setAutoJudge(e.target.checked)}
                     className="accent-blue-500"
                   />
-                  Auto sędzia LLM przy Start
+                  Automatyczna ocena AI (tryb jawny)
                 </label>
                 <Badge tone="accent">{experiments.length} zapisanych</Badge>
               </div>
@@ -554,7 +636,7 @@ export function Experiments() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-arena-text">{exp.name}</span>
                       <Badge tone={meta.tone}>{meta.label}</Badge>
-                      <Badge>Prompt {exp.promptVariant}</Badge>
+                      <Badge>Prompt {(exp.promptVariants ?? [exp.promptVariant]).join(' / ')}</Badge>
                     </div>
                     <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-arena-muted">
                       <span className="font-mono">{exp.id}</span>
@@ -562,6 +644,7 @@ export function Experiments() {
                       <span>{exp.maxTokens} tok</span>
                       <span>{exp.trials} prób</span>
                       <span>{exp.taskIds.length} zadań</span>
+                      {exp.benchmarkVersion && <span title={exp.benchmarkVersion}>Benchmark {exp.benchmarkVersion.slice(0, 10)}</span>}
                     </div>
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {exp.modelIds.map((id) => (
@@ -573,21 +656,51 @@ export function Experiments() {
                         </span>
                       ))}
                     </div>
+                    {exp.description && <p className="mt-2 text-xs text-arena-muted">{exp.description}</p>}
+                    {exp.run && (
+                      <div className="mt-2 space-y-1 text-xs text-arena-muted">
+                        <progress value={exp.run.stepsFinished} max={exp.run.totalSteps}
+                          aria-label="Postęp eksperymentu" className="w-full accent-arena-accent" />
+                        <p>{exp.run.stepsFinished}/{exp.run.totalSteps} par · {exp.run.calls}/{exp.run.maxRequests} zapytań · {exp.run.knownCostUsd.toFixed(5)} USD
+                          {exp.run.unknownCosts > 0 && ` · ${exp.run.unknownCosts} bez pomiaru kosztu`}
+                        </p>
+                        <p>Szacowany koszt pełnego planu {exp.run.estimatedCostUsd === null ? '—' : `${exp.run.estimatedCostUsd.toFixed(5)} USD`}</p>
+                        {exp.run.stopReason && <p>{exp.run.stopReason}</p>}
+                        <details onToggle={e => { if (e.currentTarget.open) void showHistory(exp.id) }}>
+                          <summary className="cursor-pointer">Historia i błędy</summary>
+                          {(history[exp.id] ?? []).map(run => (
+                            <div key={run.id} className="mt-2 border-t border-arena-border pt-1">
+                              <p>{new Date(run.startedAt).toLocaleString('pl-PL')} · {statusMeta[run.status].label} · {run.calls} zapytań</p>
+                              {run.errors.map(({ step, message }, index) => <p key={index}>Krok {step}. {message}</p>)}
+                            </div>
+                          ))}
+                        </details>
+                      </div>
+                    )}
                   </div>
-                  {exp.status === 'draft' && (
+                  {exp.status === 'running' ? (
+                    <Button size="sm" variant="outline" disabled={exp.run?.cancelRequested}
+                      onClick={() => void requestCancel(exp.id)}>Anuluj</Button>
+                  ) : (
+                    <div className="flex flex-col gap-1">
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={runningExpId === exp.id}
-                      onClick={() => void handleRunExperiment(exp.id)}
+                      disabled={runningExpId !== null}
+                      onClick={() => void handleRunExperiment(exp.id,
+                        exp.run && (exp.status === 'interrupted' || exp.status === 'cancelled') ? exp.run.id : undefined)}
                     >
                       {runningExpId === exp.id ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Play className="h-3.5 w-3.5" />
                       )}
-                      {runningExpId === exp.id ? 'Generowanie…' : 'Start'}
+                      {runningExpId === exp.id ? 'Generowanie…' :
+                        exp.status === 'cancelled' || exp.status === 'interrupted' ? 'Wznów' :
+                        exp.status === 'draft' ? 'Start' : 'Nowy przebieg'}
                     </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void previewExperiment(exp.id)}>Oszacuj</Button>
+                    </div>
                   )}
                 </div>
               )

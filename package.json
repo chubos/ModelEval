@@ -11,6 +11,7 @@
     "dev:web": "npm run dev -w modeleval-client",
     "dev:api": "npm run dev -w modeleval-server",
     "build": "npm run build -w modeleval-client",
+    "test": "node --test server/src/services/*.test.ts server/src/arena.test.ts && tsx --tsconfig client/tsconfig.app.json --test client/test/ResponseMarkdown.test.tsx",
     "db:reset": "npm run db:reset -w modeleval-server",
     "db:snapshot": "npm run db:snapshot -w modeleval-server",
     "start:api": "npm run start -w modeleval-server"

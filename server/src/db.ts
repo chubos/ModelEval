@@ -12,9 +12,12 @@ import {
   models,
   promptVariantPerformance,
   promptVariants,
+  supplementaryTasks,
+  supersededPromptTemplates,
 } from './data/mockData.ts'
-import type { ArenaPair, RubricScores, VoteResult } from './types/index.ts'
-import { calculateAnalytics, isRubric } from './services/analytics.ts'
+import type { ArenaPair, ModelResponse, RubricScores, VoteResult } from './types/index.ts'
+import { calculateAnalytics } from './services/analytics.ts'
+import type { JudgeResult } from './services/judge.ts'
 export { weightedRubric } from './services/analytics.ts'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -346,6 +349,10 @@ export type ArenaPairRow = {
   experiment_id: string
   prompt_variant: string
   prompt_text: string
+  task_text?: string | null
+  task_snapshot?: string | null
+  prompt_variant_b?: string | null
+  prompt_text_b?: string | null
   model_a_id: string
   model_a_content: string
   model_a_latency_ms: number
@@ -364,6 +371,7 @@ export type ArenaPairRow = {
   model_b_error: string | null
   left_is_a: number
   vote: VoteResult | null
+  vote_source?: 'human' | 'human_open' | null
   rubric_a: string | null
   rubric_b: string | null
   judged_at: string | null
@@ -372,9 +380,10 @@ export type ArenaPairRow = {
   model_a_meta?: string | null
   model_b_meta?: string | null
   hallucination_checked?: number
+  blind?: number
 }
 
-export function mapPair(row: ArenaPairRow): ArenaPair {
+function mapStoredPair(row: ArenaPairRow): ArenaPair {
   return {
     id: row.id,
     origin: row.origin ?? 'legacy',
@@ -409,9 +418,74 @@ export function mapPair(row: ArenaPairRow): ArenaPair {
       error: row.model_b_error,
     },
     vote: row.vote,
+    voteSource: row.vote ? (row.vote_source ?? 'historical') : null,
     rubricA: row.rubric_a ? (JSON.parse(row.rubric_a) as RubricScores) : null,
     rubricB: row.rubric_b ? (JSON.parse(row.rubric_b) as RubricScores) : null,
     judgedAt: row.judged_at,
+  }
+}
+
+export const visiblePairSql = `(p.blind = 0 OR p.vote IS NOT NULL)
+  AND p.model_a_error IS NULL AND p.model_b_error IS NULL`
+
+export function orientVote<T extends VoteResult | null>(vote: T, leftIsA: number): VoteResult | null {
+  if (leftIsA || vote === 'tie' || vote === 'both_bad' || vote === null) return vote
+  return vote === 'a_wins' ? 'b_wins' : 'a_wins'
+}
+
+type HiddenResponse = { content: string; error?: string; modelId?: never }
+type PublicPair = Omit<ArenaPair, 'leftIsA' | 'modelA' | 'modelB' | 'experimentId'> & {
+  visibility: 'blind' | 'revealed' | 'open' | 'failed'
+  comparisonKind: 'models' | 'prompts'
+  experimentId?: string
+  modelA: ModelResponse | HiddenResponse
+  modelB: ModelResponse | HiddenResponse
+  judgedByAi: boolean
+}
+
+export function mapPair(row: ArenaPairRow): PublicPair {
+  const leftIsA = row.left_is_a === 1
+  const left = leftIsA ? 'a' : 'b'
+  const right = leftIsA ? 'b' : 'a'
+  const failed = Boolean(row.model_a_error || row.model_b_error)
+  const visibility = failed ? 'failed' : row.blind === 0 ? 'open' : row.vote ? 'revealed' : 'blind'
+  const comparisonKind = row.prompt_variant_b ? 'prompts' : 'models'
+  const judgeResult = latestJudgment(row.id)
+  const judgedByAi = judgeResult !== null
+  if (visibility === 'blind' || visibility === 'failed') {
+    const response = (side: 'a' | 'b'): HiddenResponse => row[`model_${side}_error`]
+      ? { content: '', error: 'Generowanie odpowiedzi nie powiodło się.' }
+      : { content: row[`model_${side}_content`] }
+    return {
+      id: row.id, taskId: row.task_id, promptVariant: row.prompt_variant as ArenaPair['promptVariant'],
+      promptText: row.task_text ?? (db.prepare('SELECT content FROM tasks WHERE id=?').get(row.task_id) as
+        { content: string } | undefined)?.content ?? '',
+      comparisonKind, visibility, judgedByAi, modelA: response(left), modelB: response(right),
+      vote: null, rubricA: null, rubricB: null, judgedAt: null,
+    }
+  }
+  const { leftIsA: _, modelA, modelB, rubricA, rubricB, ...pair } = mapStoredPair(row)
+  modelA.prompt = { variant: pair.promptVariant, version: modelA.metadata?.promptVersion ?? null, text: row.prompt_text }
+  modelB.prompt = {
+    variant: (row.prompt_variant_b ?? pair.promptVariant) as ArenaPair['promptVariant'],
+    version: modelB.metadata?.promptVersion ?? null, text: row.prompt_text_b ?? row.prompt_text,
+  }
+  const judgment = judgeResult && !leftIsA ? {
+    ...judgeResult,
+    vote: orientVote(judgeResult.vote, row.left_is_a) as VoteResult,
+    rubricA: judgeResult.rubricB,
+    rubricB: judgeResult.rubricA,
+    reasonsA: judgeResult.reasonsB,
+    reasonsB: judgeResult.reasonsA,
+    hallucinationA: judgeResult.hallucinationB,
+    hallucinationB: judgeResult.hallucinationA,
+    firstAnswer: judgeResult.firstAnswer === 'a' ? 'b' as const : 'a' as const,
+  } : judgeResult
+  return {
+    ...pair, promptText: row.task_text ?? pair.promptText, comparisonKind, visibility, judgedByAi,
+    judgeResult: judgment, vote: orientVote(row.vote, row.left_is_a),
+    modelA: leftIsA ? modelA : modelB, modelB: leftIsA ? modelB : modelA,
+    rubricA: leftIsA ? rubricA : rubricB, rubricB: leftIsA ? rubricB : rubricA,
   }
 }
 
@@ -483,15 +557,31 @@ function migrateAnalytics() {
     db.exec(`CREATE TABLE IF NOT EXISTS judge_cost_events (
       id INTEGER PRIMARY KEY, pair_id TEXT NOT NULL, created_at TEXT NOT NULL, cost REAL NOT NULL,
       FOREIGN KEY(pair_id) REFERENCES arena_pairs(id) ON DELETE CASCADE
-    )`)
+    );
+    CREATE TABLE IF NOT EXISTS judge_results (
+      id INTEGER PRIMARY KEY,
+      pair_id TEXT NOT NULL REFERENCES arena_pairs(id) ON DELETE CASCADE,
+      created_at TEXT NOT NULL,
+      result TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_judge_result_pair ON judge_results(pair_id, id);`)
+    const columns = db.prepare('PRAGMA table_info(arena_pairs)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'vote_source')) {
+      db.exec('ALTER TABLE arena_pairs ADD COLUMN vote_source TEXT')
+    }
+    if (!columns.some(column => column.name === 'blind')) {
+      db.exec('ALTER TABLE arena_pairs ADD COLUMN blind INTEGER NOT NULL DEFAULT 1')
+    }
   })()
 }
 
 /** Derived tables only. Source pairs and judgment timestamps are never changed. */
 export function rebuildAnalyticsFromPairs() {
   return db.transaction(() => {
-    const pairs = db.prepare(`SELECT p.*, t.category FROM arena_pairs p JOIN tasks t ON t.id=p.task_id`).all() as import('./services/analytics.ts').AnalyticsPair[]
-    const costs = db.prepare(`SELECT created_at,cost FROM judge_cost_events`).all() as import('./services/analytics.ts').JudgeCost[]
+    const pairs = db.prepare(`SELECT p.*, COALESCE(json_extract(p.task_snapshot,'$.category'),t.category) AS category
+      FROM arena_pairs p JOIN tasks t ON t.id=p.task_id WHERE ${visiblePairSql}`).all() as import('./services/analytics.ts').AnalyticsPair[]
+    const costs = db.prepare(`SELECT j.created_at,j.cost FROM judge_cost_events j
+      JOIN arena_pairs p ON p.id=j.pair_id WHERE ${visiblePairSql}`).all() as import('./services/analytics.ts').JudgeCost[]
     const data = calculateAnalytics(pairs,costs)
     db.exec(`DELETE FROM leaderboard; DELETE FROM category_stats; DELETE FROM prompt_variant_stats; DELETE FROM cost_daily;`)
     const insert = (table: string, rows: Record<string, unknown>[]) => {
@@ -513,22 +603,23 @@ export function rebuildAnalyticsFromPairs() {
   })()
 }
 
-export function applyJudgmentToPair(opts: {
-  pairId: string; vote: VoteResult; rubricA: RubricScores; rubricB: RubricScores;
-  hallucinationA?: boolean; hallucinationB?: boolean; previousVote: VoteResult | null;
-  modelAId: string; modelBId: string; category?: string; promptVariant?: string;
-  pairCostUsd?: number; judgeCostUsd?: number;
-}) {
-  if (!isRubric(opts.rubricA) || !isRubric(opts.rubricB) || !['a_wins','b_wins','tie','both_bad'].includes(opts.vote)) throw new Error('Nieprawidłowa ocena')
+export function latestJudgment(pairId: string): JudgeResult | null {
+  const row = db.prepare('SELECT result FROM judge_results WHERE pair_id = ? ORDER BY id DESC LIMIT 1')
+    .get(pairId) as { result: string } | undefined
+  return row ? JSON.parse(row.result) as JudgeResult : null
+}
+
+export function applyJudgmentToPair(pairId: string, judgment: JudgeResult) {
   db.transaction(() => {
     const now = new Date().toISOString()
-    const checked = typeof opts.hallucinationA === 'boolean' && typeof opts.hallucinationB === 'boolean'
-    const info = db.prepare(`UPDATE arena_pairs SET vote=@vote, rubric_a=@a, rubric_b=@b,
-      model_a_hallucinated=@ha, model_b_hallucinated=@hb, hallucination_checked=@checked, judged_at=@now WHERE id=@id`)
-      .run({vote:opts.vote,a:JSON.stringify(opts.rubricA),b:JSON.stringify(opts.rubricB),ha:opts.hallucinationA ? 1:0,hb:opts.hallucinationB ? 1:0,checked:checked?1:0,now,id:opts.pairId})
-    if (!info.changes) throw new Error('Pair not found')
-    if (typeof opts.judgeCostUsd === 'number' && Number.isFinite(opts.judgeCostUsd) && opts.judgeCostUsd >= 0) {
-      db.prepare(`INSERT INTO judge_cost_events(pair_id,created_at,cost) VALUES(?,?,?)`).run(opts.pairId,now,opts.judgeCostUsd)
+    db.prepare('INSERT INTO judge_results (pair_id, created_at, result) VALUES (?, ?, ?)')
+      .run(pairId, now, JSON.stringify(judgment))
+    db.prepare(`UPDATE arena_pairs SET model_a_hallucinated = ?, model_b_hallucinated = ?,
+      hallucination_checked = 1 WHERE id = ?`)
+      .run(Number(judgment.hallucinationA), Number(judgment.hallucinationB), pairId)
+    if (judgment.costUsd !== null) {
+      db.prepare('INSERT INTO judge_cost_events (pair_id, created_at, cost) VALUES (?, ?, ?)')
+        .run(pairId, now, judgment.costUsd)
     }
     rebuildAnalyticsFromPairs()
   })()
@@ -558,9 +649,91 @@ function migrateProvenance() {
   })()
 }
 
+function migratePromptComparisons() {
+  db.transaction(() => {
+    const columns = db.prepare('PRAGMA table_info(arena_pairs)').all() as Array<{ name: string }>
+    for (const column of ['task_text', 'task_snapshot', 'prompt_variant_b', 'prompt_text_b']) {
+      if (!columns.some(existing => existing.name === column)) {
+        db.exec(`ALTER TABLE arena_pairs ADD COLUMN ${column} TEXT`)
+      }
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS prompt_template_versions (
+      variant_id TEXT NOT NULL, version INTEGER NOT NULL, template TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY (variant_id, version)
+    );
+    INSERT OR IGNORE INTO prompt_template_versions
+      SELECT id, version, template, updated_at FROM prompt_variants;`)
+    const read = db.prepare('SELECT template, version FROM prompt_variants WHERE id=?')
+    const update = db.prepare(`UPDATE prompt_variants SET name=?, description=?, template=?,
+      version=?, updated_at=?, changelog=? WHERE id=?`)
+    for (const variant of promptVariants) {
+      if (variant.id === 'A') continue
+      const current = read.get(variant.id) as { template: string; version: number } | undefined
+      if (current?.version === variant.version - 1 &&
+          current.template.replaceAll('\r\n', '\n') === supersededPromptTemplates[variant.id].replaceAll('\r\n', '\n')) {
+        update.run(variant.name, variant.description, variant.template, variant.version,
+          variant.updatedAt, variant.changelog, variant.id)
+      }
+    }
+    db.exec(`INSERT OR IGNORE INTO prompt_template_versions
+      SELECT id, version, template, updated_at FROM prompt_variants;`)
+  })()
+}
+
+function migrateBenchmark() {
+  db.transaction(() => {
+    const columns = db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'version')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1')
+    }
+    if (!columns.some(column => column.name === 'reference_answer')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN reference_answer TEXT')
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS task_versions (
+      task_id TEXT NOT NULL, version INTEGER NOT NULL, snapshot TEXT NOT NULL,
+      PRIMARY KEY (task_id, version)
+    );`)
+    const seeded = db.prepare("SELECT 1 FROM meta WHERE key='benchmark-v2-seeded'").get()
+    if (!seeded) {
+      const insert = db.prepare(`INSERT OR IGNORE INTO tasks
+        (id, title, content, category, criteria, expected_elements, difficulty, reference_answer)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      for (const task of supplementaryTasks) {
+        insert.run(task.id, task.title, task.content, task.category, task.criteria,
+          JSON.stringify(task.expectedElements), task.difficulty, task.referenceAnswer ?? null)
+      }
+      db.prepare("INSERT INTO meta (key,value) VALUES ('benchmark-v2-seeded','1')").run()
+    }
+    db.exec(`INSERT OR IGNORE INTO task_versions
+      SELECT id, version, json_object('id',id,'title',title,'content',content,'category',category,
+        'criteria',criteria,'expectedElements',json(expected_elements),'difficulty',difficulty,
+        'referenceAnswer',reference_answer,'version',version)
+      FROM tasks WHERE id NOT LIKE 'task-live-%' AND json_valid(expected_elements);`)
+  })()
+}
+
+function migrateExperimentRuns() {
+  db.transaction(() => {
+    const columns = db.prepare('PRAGMA table_info(experiments)').all() as Array<{ name: string }>
+    if (!columns.some(column => column.name === 'configuration')) {
+      db.exec('ALTER TABLE experiments ADD COLUMN configuration TEXT')
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS experiment_runs (
+      id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL REFERENCES experiments(id),
+      status TEXT NOT NULL, plan TEXT NOT NULL, state TEXT NOT NULL,
+      cancellation_requested INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_active_experiment_run ON experiment_runs(experiment_id) WHERE status = 'running';
+    CREATE INDEX IF NOT EXISTS idx_experiment_runs_history ON experiment_runs(experiment_id, created_at);`)
+  })()
+}
+
 initSchema()
 seedIfEmpty()
 syncCatalogModels()
 migrateAnalytics()
 migrateProvenance()
+migratePromptComparisons()
+migrateBenchmark()
+migrateExperimentRuns()
 rebuildAnalyticsFromPairs()

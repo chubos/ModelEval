@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import cors from 'cors'
@@ -6,14 +7,20 @@ import express from 'express'
 import {
   applyJudgmentToPair,
   db,
-  ensureExperimentExists,
-  ensureModelExists,
-  ensureTaskExists,
   mapPair,
+  orientVote,
   rebuildAnalyticsFromPairs,
+  visiblePairSql,
   type ArenaPairRow,
 } from './db.ts'
-import { calculateAnalytics, isRubric, type AnalyticsPair, type JudgeCost } from './services/analytics.ts'
+import { models as catalogModels } from './data/mockData.ts'
+import { isRubric } from './services/analytics.ts'
+import { reportFilters, scopedResearch } from './services/researchMetrics.ts'
+import {
+  benchmarkManifest, benchmarkTasks, BenchmarkInputError, createTask, getTask, importTasks, updateTask,
+} from './services/benchmark.ts'
+import { beginRun, cancelRun, executeRun, makeRunPlan, previewRun, recoverExperimentRuns, runHistory } from './services/experimentRuns.ts'
+import { experimentList, getExperiment, isPromptVariant, saveExperiment, snapshotTasks } from './services/experiments.ts'
 import { judgePairwise } from './services/judge.ts'
 import {
   callLlmChat,
@@ -23,7 +30,6 @@ import {
 } from './services/llm.ts'
 import { generateArenaPair } from './services/pairFactory.ts'
 import type {
-  BenchmarkTask,
   ExperimentConfig,
   PromptVariant,
   PromptVariantId,
@@ -51,9 +57,17 @@ for (const envPath of envLocations) {
   }
 }
 
-const app = express()
+export const app = express()
 const PORT = Number(process.env.PORT ?? 3001)
 
+app.use((req, res, next) => {
+  const origin = req.header('origin')
+  if (origin && !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin)) {
+    res.status(403).json({ error: 'API jest dostępne z lokalnego interfejsu.' })
+    return
+  }
+  next()
+})
 app.use(cors())
 app.use(express.json({ limit: '2mb' }))
 
@@ -66,7 +80,7 @@ app.get('/api/config', (_req, res) => {
   const apiKey = resolveApiKey()
   res.json({
     hasApiKey: Boolean(apiKey),
-    maskedKey: apiKey ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}` : null,
+    maskedKey: apiKey ? apiKey.length > 8 ? `${apiKey.slice(0, 4)}...${apiKey.slice(-4)}` : '••••' : null,
     baseUrl: normalizeBaseUrl(),
     defaultModelA: process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash',
     defaultModelB: process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini',
@@ -113,104 +127,48 @@ app.post('/api/llm/verify', async (req, res) => {
 
 /* ─── Models ─── */
 app.get('/api/models', (_req, res) => {
-  const rows = db.prepare(`SELECT id, name, provider, color FROM models ORDER BY name`).all()
+  const catalogIds = catalogModels.map(model => model.id)
+  const rows = db.prepare(`SELECT m.id, m.name, m.provider, m.color FROM models m
+    WHERE m.id IN (${catalogIds.map(() => '?').join(',')})
+      OR EXISTS (SELECT 1 FROM arena_pairs p
+        WHERE (p.model_a_id = m.id OR p.model_b_id = m.id) AND ${visiblePairSql})
+    ORDER BY m.name`).all(...catalogIds)
   res.json(rows)
 })
 
 /* ─── Tasks ─── */
-function mapTask(row: {
-  id: string
-  title: string
-  content: string
-  category: string
-  criteria: string
-  expected_elements: string
-  difficulty: number
-}): BenchmarkTask {
-  return {
-    id: row.id,
-    title: row.title,
-    content: row.content,
-    category: row.category as BenchmarkTask['category'],
-    criteria: row.criteria,
-    expectedElements: JSON.parse(row.expected_elements) as string[],
-    difficulty: row.difficulty as BenchmarkTask['difficulty'],
-  }
-}
-
 app.get('/api/tasks', (_req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM tasks ORDER BY id`)
-    .all() as Parameters<typeof mapTask>[0][]
-  res.json(rows.map(mapTask))
+  res.json(benchmarkTasks())
+})
+
+app.get('/api/benchmark', (_req, res) => {
+  res.json(benchmarkManifest())
+})
+
+app.post('/api/benchmark/import', (req, res) => {
+  const { format, text } = (req.body ?? {}) as { format?: unknown; text?: unknown }
+  res.json({ ...importTasks(format, text), ...benchmarkManifest() })
 })
 
 app.post('/api/tasks', (req, res) => {
-  const body = req.body as Partial<BenchmarkTask>
-  const count = (
-    db.prepare(`SELECT COUNT(*) AS c FROM tasks`).get() as { c: number }
-  ).c
-  const id = body.id ?? `task-${String(count + 1).padStart(3, '0')}`
-  const task: BenchmarkTask = {
-    id,
-    title: body.title ?? 'Nowe zadanie',
-    content: body.content ?? '',
-    category: body.category ?? 'wiedza',
-    criteria: body.criteria ?? '',
-    expectedElements: body.expectedElements ?? [],
-    difficulty: body.difficulty ?? 2,
-  }
-  db.prepare(
-    `INSERT INTO tasks (id, title, content, category, criteria, expected_elements, difficulty)
-     VALUES (@id, @title, @content, @category, @criteria, @expected_elements, @difficulty)`,
-  ).run({
-    id: task.id,
-    title: task.title,
-    content: task.content,
-    category: task.category,
-    criteria: task.criteria,
-    expected_elements: JSON.stringify(task.expectedElements),
-    difficulty: task.difficulty,
-  })
-  res.status(201).json(task)
+  res.status(201).json(createTask(req.body))
 })
 
 app.put('/api/tasks/:id', (req, res) => {
-  const existing = db.prepare(`SELECT id FROM tasks WHERE id = ?`).get(req.params.id)
-  if (!existing) {
-    res.status(404).json({ error: 'Task not found' })
-    return
-  }
-  const body = req.body as Partial<BenchmarkTask>
-  const current = mapTask(
-    db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(req.params.id) as Parameters<
-      typeof mapTask
-    >[0],
-  )
-  const next: BenchmarkTask = {
-    ...current,
-    ...body,
-    id: current.id,
-    expectedElements: body.expectedElements ?? current.expectedElements,
-  }
-  db.prepare(
-    `UPDATE tasks SET title=@title, content=@content, category=@category, criteria=@criteria,
-     expected_elements=@expected_elements, difficulty=@difficulty WHERE id=@id`,
-  ).run({
-    id: next.id,
-    title: next.title,
-    content: next.content,
-    category: next.category,
-    criteria: next.criteria,
-    expected_elements: JSON.stringify(next.expectedElements),
-    difficulty: next.difficulty,
-  })
-  rebuildAnalyticsFromPairs()
-  res.json(next)
+  res.json(updateTask(req.params.id, req.body))
 })
 
 app.delete('/api/tasks/:id', (req, res) => {
-  const info = db.prepare(`DELETE FROM tasks WHERE id = ?`).run(req.params.id)
+  let info
+  try {
+    info = db.prepare('DELETE FROM tasks WHERE id=?').run(req.params.id)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+      res.status(409).json({ error: 'Zadanie jest powiązane z zapisanym pojedynkiem.' })
+      return
+    }
+    throw error
+  }
   if (info.changes === 0) {
     res.status(404).json({ error: 'Task not found' })
     return
@@ -219,6 +177,8 @@ app.delete('/api/tasks/:id', (req, res) => {
 })
 
 /* ─── Prompts ─── */
+
+
 function mapPrompt(row: {
   id: string
   name: string
@@ -254,7 +214,12 @@ app.put('/api/prompts/:id', (req, res) => {
     res.status(404).json({ error: 'Prompt variant not found' })
     return
   }
-  const body = req.body as Partial<PromptVariant>
+  const body = (req.body ?? {}) as Partial<PromptVariant>
+  if (body.template !== undefined && (typeof body.template !== 'string' ||
+      !body.template.includes('{{task}}') || body.template.includes('{{criteria}}'))) {
+    res.status(400).json({ error: 'Szablon musi zawierać {{task}}. Kryteria benchmarku są dostępne dla sędziego.' })
+    return
+  }
   const nextVersion = body.template && body.template !== row.template ? row.version + 1 : row.version
   const updated = {
     id: row.id,
@@ -269,126 +234,41 @@ app.put('/api/prompts/:id', (req, res) => {
         ? `v${nextVersion}: ręczna edycja szablonu.`
         : row.changelog),
   }
-  db.prepare(
-    `UPDATE prompt_variants SET name=@name, description=@description, template=@template,
-     version=@version, updated_at=@updated_at, changelog=@changelog WHERE id=@id`,
-  ).run(updated)
+  db.transaction(() => {
+    db.prepare(`UPDATE prompt_variants SET name=@name, description=@description, template=@template,
+      version=@version, updated_at=@updated_at, changelog=@changelog WHERE id=@id`).run(updated)
+    db.prepare(`INSERT OR IGNORE INTO prompt_template_versions (variant_id,version,template,updated_at)
+      VALUES (@id,@version,@template,@updated_at)`).run(updated)
+  })()
   res.json(mapPrompt(updated))
 })
 
 /* ─── Experiments ─── */
-function mapExperiment(row: {
-  id: string
-  name: string
-  model_ids: string
-  prompt_variant: string
-  temperature: number
-  max_tokens: number
-  trials: number
-  task_ids: string
-  status: string
-  created_at: string
-}): ExperimentConfig {
-  return {
-    id: row.id,
-    name: row.name,
-    modelIds: JSON.parse(row.model_ids) as string[],
-    promptVariant: row.prompt_variant as PromptVariantId,
-    temperature: row.temperature,
-    maxTokens: row.max_tokens,
-    trials: row.trials,
-    taskIds: JSON.parse(row.task_ids) as string[],
-    status: row.status as ExperimentConfig['status'],
-    createdAt: row.created_at,
-  }
-}
-
 app.get('/api/experiments', (_req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM experiments ORDER BY created_at DESC`)
-    .all() as Parameters<typeof mapExperiment>[0][]
-  res.json(rows.map(mapExperiment))
+  res.json(experimentList())
 })
 
 app.post('/api/experiments', (req, res) => {
-  const body = req.body as Partial<ExperimentConfig>
-  if (!body.name || !body.modelIds || body.modelIds.length < 2) {
-    res.status(400).json({ error: 'name and at least 2 modelIds required' })
-    return
-  }
-  const count = (
-    db.prepare(`SELECT COUNT(*) AS c FROM experiments`).get() as { c: number }
-  ).c
-  const exp: ExperimentConfig = {
-    id: `exp-${String(count + 1).padStart(3, '0')}`,
-    name: body.name,
-    modelIds: body.modelIds,
-    promptVariant: body.promptVariant ?? 'A',
-    temperature: body.temperature ?? 0.2,
-    maxTokens: body.maxTokens ?? 1024,
-    trials: body.trials ?? 3,
-    taskIds: body.taskIds ?? [],
-    status: 'draft',
-    createdAt: new Date().toISOString(),
-  }
-  db.prepare(
-    `INSERT INTO experiments
-     (id, name, model_ids, prompt_variant, temperature, max_tokens, trials, task_ids, status, created_at)
-     VALUES (@id, @name, @model_ids, @prompt_variant, @temperature, @max_tokens, @trials, @task_ids, @status, @created_at)`,
-  ).run({
-    id: exp.id,
-    name: exp.name,
-    model_ids: JSON.stringify(exp.modelIds),
-    prompt_variant: exp.promptVariant,
-    temperature: exp.temperature,
-    max_tokens: exp.maxTokens,
-    trials: exp.trials,
-    task_ids: JSON.stringify(exp.taskIds),
-    status: exp.status,
-    created_at: exp.createdAt,
-  })
-  res.status(201).json(exp)
+  res.status(201).json(saveExperiment((req.body ?? {}) as Partial<ExperimentConfig>))
 })
 
 app.patch('/api/experiments/:id', (req, res) => {
-  const row = db.prepare(`SELECT * FROM experiments WHERE id = ?`).get(req.params.id) as
-    | Parameters<typeof mapExperiment>[0]
-    | undefined
-  if (!row) {
-    res.status(404).json({ error: 'Experiment not found' })
-    return
-  }
-  const current = mapExperiment(row)
-  const body = req.body as Partial<ExperimentConfig>
-  const next: ExperimentConfig = {
-    ...current,
-    ...body,
-    id: current.id,
-    modelIds: body.modelIds ?? current.modelIds,
-    taskIds: body.taskIds ?? current.taskIds,
-  }
-  db.prepare(
-    `UPDATE experiments SET name=@name, model_ids=@model_ids, prompt_variant=@prompt_variant,
-     temperature=@temperature, max_tokens=@max_tokens, trials=@trials, task_ids=@task_ids, status=@status
-     WHERE id=@id`,
-  ).run({
-    id: next.id,
-    name: next.name,
-    model_ids: JSON.stringify(next.modelIds),
-    prompt_variant: next.promptVariant,
-    temperature: next.temperature,
-    max_tokens: next.maxTokens,
-    trials: next.trials,
-    task_ids: JSON.stringify(next.taskIds),
-    status: next.status,
-  })
-  res.json(next)
+  res.json(saveExperiment((req.body ?? {}) as Partial<ExperimentConfig>, req.params.id))
+})
+
+app.get('/api/experiments/:id/runs', (req, res) => {
+  getExperiment(req.params.id)
+  res.json(runHistory(req.params.id))
+})
+
+app.post('/api/experiments/:id/cancel', (req, res) => {
+  res.json(cancelRun(req.params.id))
 })
 
 /* ─── Arena ─── */
 app.get('/api/arena', (_req, res) => {
   const rows = db
-    .prepare(`SELECT * FROM arena_pairs ORDER BY id`)
+    .prepare(`SELECT * FROM arena_pairs ORDER BY generated_at, rowid`)
     .all() as ArenaPairRow[]
   res.json(rows.map(mapPair))
 })
@@ -413,13 +293,13 @@ app.post('/api/arena/:id/vote', (req, res) => {
     return
   }
 
-  const { vote, rubricA, rubricB } = req.body as {
+  const { vote: displayVote, rubricA, rubricB } = (req.body ?? {}) as {
     vote: VoteResult
     rubricA?: RubricScores | null
     rubricB?: RubricScores | null
   }
 
-  if (!vote || !['a_wins', 'b_wins', 'tie', 'both_bad'].includes(vote)) {
+  if (!displayVote || !['a_wins', 'b_wins', 'tie', 'both_bad'].includes(displayVote)) {
     res.status(400).json({ error: 'Invalid vote' })
     return
   }
@@ -428,14 +308,36 @@ app.post('/api/arena/:id/vote', (req, res) => {
     res.status(400).json({error:'Oceny muszą być liczbami całkowitymi od 1 do 5.'})
     return
   }
-  if (row.model_a_error || row.model_b_error) { res.status(400).json({error:'Nie można ocenić nieudanego pojedynku.'}); return }
-  const a = rubricA ? JSON.stringify(rubricA) : row.rubric_a
-  const b = rubricB ? JSON.stringify(rubricB) : row.rubric_b
-  if (row.vote !== vote || row.rubric_a !== a || row.rubric_b !== b) {
-    db.transaction(() => {
-      db.prepare(`UPDATE arena_pairs SET vote=?,rubric_a=?,rubric_b=?,judged_at=? WHERE id=?`).run(vote,a,b,new Date().toISOString(),row.id)
-      rebuildAnalyticsFromPairs()
+  if (row.model_a_error || row.model_b_error || !row.model_a_content.trim() || !row.model_b_content.trim()) {
+    res.status(400).json({ error: 'Nie można ocenić nieudanego pojedynku.' })
+    return
+  }
+  const vote = orientVote(displayVote, row.left_is_a)
+  const [scoresA, scoresB] = row.left_is_a ? [rubricA, rubricB] : [rubricB, rubricA]
+  const a = scoresA ? JSON.stringify(scoresA) : row.rubric_a
+  const b = scoresB ? JSON.stringify(scoresB) : row.rubric_b
+  const changed = row.vote !== vote || row.rubric_a !== a || row.rubric_b !== b
+  if (row.blind !== 0 && row.vote) {
+    if (changed) {
+      res.status(409).json({ error: 'Głos anonimowy jest zapisany. Tożsamość modeli została ujawniona.' })
+      return
+    }
+    res.json(mapPair(row))
+    return
+  }
+  if (changed || row.vote_source !== 'human_open') {
+    const voteSource = row.blind === 0 ? 'human_open' : 'human'
+    const saved = db.transaction(() => {
+      const { changes } = db.prepare(`UPDATE arena_pairs SET vote=?,rubric_a=?,rubric_b=?,judged_at=?,vote_source=?
+        WHERE id=? AND (blind=0 OR vote IS NULL)`)
+        .run(vote, a, b, new Date().toISOString(), voteSource, row.id)
+      if (changes) rebuildAnalyticsFromPairs()
+      return changes > 0
     })()
+    if (!saved) {
+      res.status(409).json({ error: 'Pojedynek został zmieniony. Odśwież Arenę.' })
+      return
+    }
   }
 
   const updated = db.prepare(`SELECT * FROM arena_pairs WHERE id = ?`).get(req.params.id) as ArenaPairRow
@@ -444,31 +346,32 @@ app.post('/api/arena/:id/vote', (req, res) => {
 
 async function judgeStoredPair(
   row: ArenaPairRow,
-  config: { apiKey?: string; baseUrl?: string; judgeModel?: string },
+  config: { apiKey?: string; baseUrl?: string; judgeModel?: string; maxAttempts?: number; firstAnswer?: 'a' | 'b' },
 ) {
-  const taskRow = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(row.task_id) as
-    | Parameters<typeof mapTask>[0]
-    | undefined
-  const task = taskRow
-    ? mapTask(taskRow)
-    : {
+  if (row.model_a_error || row.model_b_error || !row.model_a_content.trim() || !row.model_b_content.trim()) {
+    throw new Error('Sędzia może ocenić tylko parę z dwiema poprawnie wygenerowanymi odpowiedziami.')
+  }
+  const task = (row.task_snapshot ? JSON.parse(row.task_snapshot) as ReturnType<typeof getTask> : getTask(row.task_id))
+    ?? {
         id: row.task_id,
         title: row.task_id,
         content: row.prompt_text,
         category: 'wiedza' as const,
         criteria: 'Ogólna jakość odpowiedzi',
         expectedElements: [] as string[],
+        referenceAnswer: null,
         difficulty: 2 as const,
       }
 
   const judgment = await judgePairwise(
     {
       taskTitle: task.title,
-      taskContent: task.content,
+      taskContent: row.task_text ?? task.content,
       criteria: task.criteria,
       expectedElements: task.expectedElements,
+      referenceAnswer: task.referenceAnswer,
       category: task.category,
-      promptText: row.prompt_text,
+      promptText: row.prompt_variant_b ? row.task_text ?? task.content : row.prompt_text,
       responseA: row.model_a_content,
       responseB: row.model_b_content,
     },
@@ -476,28 +379,15 @@ async function judgeStoredPair(
       apiKey: config.apiKey,
       baseUrl: config.baseUrl,
       judgeModel: config.judgeModel,
-      model: config.judgeModel || process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-2.5-flash',
+      maxAttempts: config.maxAttempts,
+      firstAnswer: config.firstAnswer,
     },
   )
 
-  applyJudgmentToPair({
-    pairId: row.id,
-    vote: judgment.vote,
-    rubricA: judgment.rubricA,
-    rubricB: judgment.rubricB,
-    hallucinationA: judgment.hallucinationA,
-    hallucinationB: judgment.hallucinationB,
-    previousVote: row.vote,
-    modelAId: row.model_a_id,
-    modelBId: row.model_b_id,
-    category: task.category,
-    promptVariant: row.prompt_variant,
-    pairCostUsd: row.model_a_cost_usd + row.model_b_cost_usd,
-    judgeCostUsd: judgment.costUsd,
-  })
+  applyJudgmentToPair(row.id, judgment)
 
   const updated = db.prepare(`SELECT * FROM arena_pairs WHERE id = ?`).get(row.id) as ArenaPairRow
-  return { pair: mapPair(updated), judgment }
+  return { pair: mapPair(updated) }
 }
 
 app.post('/api/arena/:id/judge', async (req, res) => {
@@ -509,30 +399,40 @@ app.post('/api/arena/:id/judge', async (req, res) => {
     return
   }
 
-  const body = req.body as {
+  const body = (req.body ?? {}) as {
     config?: { apiKey?: string; baseUrl?: string; judgeModel?: string }
+    firstPanel?: 'A' | 'B'
   }
+  if (body.firstPanel !== undefined && body.firstPanel !== 'A' && body.firstPanel !== 'B') {
+    res.status(400).json({ error: 'Wybierz panel A lub B.' })
+    return
+  }
+  const firstAnswer = body.firstPanel === undefined ? undefined :
+    (body.firstPanel === 'A') === Boolean(row.left_is_a) ? 'a' : 'b'
 
   try {
-    const result = await judgeStoredPair(row, body.config ?? {})
+    const result = await judgeStoredPair(row, { ...body.config, firstAnswer })
     res.json(result)
   } catch (err: unknown) {
-    res.status(400).json({ error: err instanceof Error ? err.message : String(err) })
+    res.status(400).json({ error: judgeErrorMessage(row, err) })
   }
 })
+
+function judgeErrorMessage(row: ArenaPairRow, error: unknown): string {
+  if (row.blind !== 0 && !row.vote) return 'Sędzia nie zwrócił prawidłowej oceny. Sprawdź ustawienia API i spróbuj ponownie.'
+  return error instanceof Error ? error.message : 'Sędzia nie zwrócił prawidłowej oceny.'
+}
 
 app.post('/api/arena/judge-pending', async (req, res) => {
   const body = req.body as {
     experimentId?: string
     config?: { apiKey?: string; baseUrl?: string; judgeModel?: string }
   }
-  const rows = (
-    body.experimentId
-      ? db
-          .prepare(`SELECT * FROM arena_pairs WHERE vote IS NULL AND experiment_id = ? ORDER BY id`)
-          .all(body.experimentId)
-      : db.prepare(`SELECT * FROM arena_pairs WHERE vote IS NULL ORDER BY id`).all()
-  ) as ArenaPairRow[]
+  const rows = db.prepare(`SELECT p.* FROM arena_pairs p
+    WHERE p.model_a_error IS NULL AND p.model_b_error IS NULL
+      AND (? IS NULL OR p.experiment_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM judge_results j WHERE j.pair_id = p.id)
+    ORDER BY p.id`).all(body.experimentId ?? null, body.experimentId ?? null) as ArenaPairRow[]
 
   const judged = []
   const errors: Array<{ pairId: string; error: string }> = []
@@ -543,7 +443,7 @@ app.post('/api/arena/judge-pending', async (req, res) => {
     } catch (err: unknown) {
       errors.push({
         pairId: row.id,
-        error: err instanceof Error ? err.message : String(err),
+        error: judgeErrorMessage(row, err),
       })
     }
   }
@@ -557,7 +457,7 @@ app.post('/api/arena/judge-pending', async (req, res) => {
 })
 
 app.post('/api/judge/universal', async (req, res) => {
-  const body = req.body as {
+  const body = (req.body ?? {}) as {
     modelAId?: string
     modelBId?: string
     promptVariant?: PromptVariantId
@@ -568,110 +468,25 @@ app.post('/api/judge/universal', async (req, res) => {
     name?: string
     config?: { apiKey?: string; baseUrl?: string }
   }
-
-  const modelAId = resolveModelName(
-    body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash',
-  )
-  const modelBId = resolveModelName(
-    body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini',
-  )
-  if (modelAId === modelBId) {
-    res.status(400).json({ error: 'Wybierz dwa różne modele do porównania.' })
-    return
+  const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash')
+  const modelBId = resolveModelName(body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini')
+  if (!modelAId || !modelBId || modelAId === modelBId) {
+    throw new BenchmarkInputError('Wybierz dwa różne modele do porównania.')
   }
-
-  const promptVariant = body.promptVariant ?? 'B'
-  const allTasks = db.prepare(`SELECT * FROM tasks ORDER BY id`).all() as Parameters<
-    typeof mapTask
-  >[0][]
-  const selected =
-    body.taskIds && body.taskIds.length > 0
-      ? allTasks.filter((t) => body.taskIds!.includes(t.id))
-      : allTasks
-
-  if (selected.length === 0) {
-    res.status(400).json({ error: 'Brak zadań w benchmarku do oceny.' })
-    return
+  const taskIds = body.taskIds?.length ? body.taskIds : benchmarkTasks().map(task => task.id)
+  if (taskIds.length > 33) {
+    throw new BenchmarkInputError('Test uniwersalny obejmuje do 33 zadań. Większy zestaw uruchom jako eksperyment.')
   }
-
-  const count = (db.prepare(`SELECT COUNT(*) AS c FROM experiments`).get() as { c: number }).c
-  const expId = `exp-univ-${String(count + 1).padStart(3, '0')}`
-  const expName =
-    body.name?.trim() ||
-    `Universal judge · ${modelAId.split('/').pop()} vs ${modelBId.split('/').pop()}`
-
-  db.prepare(
-    `INSERT INTO experiments
-     (id, name, model_ids, prompt_variant, temperature, max_tokens, trials, task_ids, status, created_at)
-     VALUES (@id, @name, @model_ids, @prompt_variant, @temperature, @max_tokens, @trials, @task_ids, @status, @created_at)`,
-  ).run({
-    id: expId,
-    name: expName,
-    model_ids: JSON.stringify([modelAId, modelBId]),
-    prompt_variant: promptVariant,
-    temperature: body.temperature ?? 0.2,
-    max_tokens: body.maxTokens ?? 1024,
-    trials: 1,
-    task_ids: JSON.stringify(selected.map((t) => t.id)),
-    status: 'running',
-    created_at: new Date().toISOString(),
+  const exp = saveExperiment({
+    name: body.name || 'Test uniwersalny AI Judge', modelIds: [modelAId, modelBId],
+    promptVariant: body.promptVariant ?? 'B', taskIds, temperature: body.temperature, maxTokens: body.maxTokens,
+    judgeModel: body.judgeModel, trials: 1,
   })
-
-  const results: Array<{
-    pair: ReturnType<typeof mapPair>
-    judgment: Awaited<ReturnType<typeof judgeStoredPair>>['judgment']
-  }> = []
-  const errors: Array<{ taskId: string; error: string }> = []
-
-  try {
-    for (const taskRow of selected) {
-      const task = mapTask(taskRow)
-      try {
-        const pairRow = await generateArenaPair({
-          taskId: task.id,
-          taskContent: task.content,
-          taskTitle: task.title,
-          criteria: task.criteria,
-          experimentId: expId,
-          experimentName: expName,
-          promptVariant,
-          modelAId,
-          modelBId,
-          temperature: body.temperature ?? 0.2,
-          maxTokens: body.maxTokens ?? 1024,
-          apiKey: body.config?.apiKey,
-          baseUrl: body.config?.baseUrl,
-        })
-
-        const judged = await judgeStoredPair(pairRow, {
-          apiKey: body.config?.apiKey,
-          baseUrl: body.config?.baseUrl,
-          judgeModel: body.judgeModel,
-        })
-        results.push(judged)
-      } catch (err: unknown) {
-        errors.push({
-          taskId: task.id,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
-    }
-  } finally {
-    db.prepare(`UPDATE experiments SET status = 'completed' WHERE id = ?`).run(expId)
-  }
-
-  const experiment = mapExperiment(
-    db.prepare(`SELECT * FROM experiments WHERE id = ?`).get(expId) as Parameters<
-      typeof mapExperiment
-    >[0],
-  )
-
+  const { run, pairs } = await runExperiment(exp.id, { autoJudge: true, config: body.config })
   res.status(201).json({
-    experiment,
-    judgedCount: results.length,
-    errorCount: errors.length,
-    results,
-    errors,
+    experiment: { ...getExperiment(exp.id).experiment, run }, judgedCount: run.judged,
+    errorCount: run.errors.length + Number(run.status !== 'completed'),
+    results: pairs.map(pair => ({ pair: mapPair(pair) })), errors: run.errors,
   })
 })
 
@@ -689,9 +504,10 @@ app.delete('/api/arena/:id', (req, res) => {
 })
 
 app.post('/api/arena/generate', async (req, res) => {
-  const body = req.body as {
+  const body = (req.body ?? {}) as {
     promptText: string
     promptVariant?: PromptVariantId
+    promptVariantB?: PromptVariantId
     modelAId?: string
     modelBId?: string
     taskId?: string
@@ -704,228 +520,114 @@ app.post('/api/arena/generate', async (req, res) => {
     }
   }
 
-  const promptText = (body.promptText ?? '').trim()
+  const promptText = typeof body.promptText === 'string' ? body.promptText.trim() : ''
   if (!promptText) {
     res.status(400).json({ error: 'Treść promptu (promptText) jest wymagana.' })
     return
   }
 
   const promptVariantId = body.promptVariant ?? 'A'
+  if (!isPromptVariant(promptVariantId) ||
+      (body.promptVariantB !== undefined && (!isPromptVariant(body.promptVariantB) || body.promptVariantB === promptVariantId))) {
+    res.status(400).json({ error: 'Wybierz prawidłowy wariant lub dwa różne warianty promptu.' })
+    return
+  }
+  if ([body.modelAId, body.modelBId, body.taskId, body.experimentId].some(value =>
+    value !== undefined && (typeof value !== 'string' || !value.trim()))) {
+    res.status(400).json({ error: 'Identyfikatory modeli, zadania i eksperymentu muszą być niepustym tekstem.' })
+    return
+  }
   const modelAId = resolveModelName(body.modelAId || process.env.DEFAULT_MODEL_A || 'google/gemini-2.5-flash')
-  const modelBId = resolveModelName(body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini')
-  const taskId = body.taskId || `task-live-${Date.now().toString(36)}`
+  const modelBId = body.promptVariantB ? modelAId :
+    resolveModelName(body.modelBId || process.env.DEFAULT_MODEL_B || 'openai/gpt-4o-mini')
+  if (!body.promptVariantB && modelAId === modelBId) {
+    res.status(400).json({ error: 'Wybierz dwa różne modele lub porównaj warianty promptu dla jednego modelu.' })
+    return
+  }
+  const taskId = body.taskId || `task-live-${randomUUID()}`
   const experimentId = body.experimentId || 'exp-live'
 
-  ensureModelExists(modelAId)
-  ensureModelExists(modelBId)
-  ensureExperimentExists(experimentId, 'Pojedynki Areny na żywo')
-  ensureTaskExists(taskId, promptText.slice(0, 60), promptText)
-
-  const taskRow = db.prepare(`SELECT criteria FROM tasks WHERE id = ?`).get(taskId) as {criteria:string} | undefined
   try {
-    const pair = await generateArenaPair({taskId, taskContent:promptText, taskTitle:promptText.slice(0,60), criteria:taskRow?.criteria,
-      experimentId, promptVariant:promptVariantId, modelAId, modelBId, apiKey:body.config?.apiKey, baseUrl:body.config?.baseUrl, temperature:body.config?.temperature, maxTokens:body.config?.maxTokens})
+    const pair = await generateArenaPair({
+      taskId, taskContent: promptText, taskTitle: promptText.slice(0, 60),
+      experimentId, experimentName: 'Pojedynki Areny na żywo',
+      promptVariant: promptVariantId, promptVariantB: body.promptVariantB, modelAId, modelBId,
+      apiKey: body.config?.apiKey, baseUrl: body.config?.baseUrl,
+      temperature: body.config?.temperature, maxTokens: body.config?.maxTokens,
+    })
     res.status(201).json(mapPair(pair))
-  } catch (err) {
-    res.status(502).json({error:err instanceof Error ? err.message : 'Błąd generowania'})
+  } catch {
+    res.status(502).json({ error: 'Nie udało się wygenerować obu odpowiedzi. Sprawdź ustawienia API i spróbuj ponownie.' })
   }
 })
 
-/** Unikalne pary (pełny round-robin). */
-function fullModelPairs(modelIds: string[]): Array<[string, string]> {
-  const pairs: Array<[string, string]> = []
-  for (let i = 0; i < modelIds.length; i++) {
-    for (let j = i + 1; j < modelIds.length; j++) {
-      pairs.push([modelIds[i], modelIds[j]])
-    }
-  }
-  return pairs
+type RunOptions = {
+  autoJudge?: boolean
+  judgeModel?: string
+  resumeRunId?: string
+  pairingMode?: 'auto' | 'full' | 'circle'
+  config?: { apiKey?: string; baseUrl?: string; judgeModel?: string }
 }
 
-/**
- * Pary okrężne: każdy model gra z sąsiadem (po tasowaniu).
- * Dla N>4 tańsze niż pełny RR, a każdy model trafia do rankingu.
- */
-function circleModelPairs(modelIds: string[]): Array<[string, string]> {
-  if (modelIds.length < 2) return []
-  if (modelIds.length === 2) return [[modelIds[0], modelIds[1]]]
-  const shuffled = [...modelIds]
-  for (let i = shuffled.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]]
+function prepareExperiment(id: string, options: RunOptions) {
+  const { experiment, benchmark } = getExperiment(id)
+  const { config = {}, resumeRunId } = options
+  if ((options.autoJudge !== undefined && typeof options.autoJudge !== 'boolean') ||
+      (resumeRunId !== undefined && typeof resumeRunId !== 'string') ||
+      (options.pairingMode !== undefined && !['auto', 'full', 'circle'].includes(options.pairingMode)) ||
+      !config || typeof config !== 'object' ||
+      (config.apiKey !== undefined && typeof config.apiKey !== 'string') ||
+      (config.baseUrl !== undefined && typeof config.baseUrl !== 'string')) {
+    throw new BenchmarkInputError('Nieprawidłowe ustawienia przebiegu.')
   }
-  const pairs: Array<[string, string]> = []
-  for (let i = 0; i < shuffled.length; i++) {
-    pairs.push([shuffled[i], shuffled[(i + 1) % shuffled.length]])
+  const baseUrl = normalizeBaseUrl(config.baseUrl)
+  let endpoint: URL
+  try { endpoint = new URL(baseUrl) } catch { throw new BenchmarkInputError('Nieprawidłowy adres dostawcy.') }
+  if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new BenchmarkInputError('Adres dostawcy nie może zawierać danych logowania, parametrów lub fragmentu.')
   }
-  return pairs
+  const plan = resumeRunId ? undefined : makeRunPlan({
+    ...experiment, modelIds: [...new Set(experiment.modelIds.map(resolveModelName))].filter(Boolean),
+  }, (benchmark ?? snapshotTasks(experiment.taskIds.length ? experiment.taskIds : ['task-001'])).tasks, {
+    autoJudge: options.autoJudge === true,
+    judgeModel: resolveModelName(experiment.judgeModel || options.judgeModel || config.judgeModel ||
+      process.env.DEFAULT_JUDGE_MODEL || 'google/gemini-2.5-flash'),
+    pairingMode: options.pairingMode === 'auto' ? undefined : options.pairingMode,
+    baseUrl,
+    knownPricing: ['openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'].includes(endpoint.hostname),
+  })
+  return { config, baseUrl, plan, resumeRunId }
 }
 
-function buildModelPairs(
-  modelIds: string[],
-  mode: 'auto' | 'full' | 'circle' = 'auto',
-): { pairs: Array<[string, string]>; mode: 'full' | 'circle' } {
-  const resolved =
-    mode === 'full' ? 'full' : mode === 'circle' ? 'circle' : modelIds.length <= 4 ? 'full' : 'circle'
-  return {
-    mode: resolved,
-    pairs: resolved === 'full' ? fullModelPairs(modelIds) : circleModelPairs(modelIds),
-  }
+app.post('/api/experiments/:id/preview', (req, res) => {
+  const { plan } = prepareExperiment(req.params.id, { ...(req.body ?? {}), resumeRunId: undefined })
+  if (!plan) throw new Error('Brak planu eksperymentu.')
+  res.json(previewRun(plan))
+})
+
+async function runExperiment(id: string, options: RunOptions) {
+  const { config, baseUrl, plan, resumeRunId } = prepareExperiment(id, options)
+  const runId = beginRun(id, baseUrl, plan, resumeRunId)
+  return executeRun(runId, config, (pair, judgeConfig) => judgeStoredPair(pair, { ...config, ...judgeConfig }))
 }
 
 app.post('/api/experiments/:id/run', async (req, res) => {
-  const row = db.prepare(`SELECT * FROM experiments WHERE id = ?`).get(req.params.id) as
-    | Parameters<typeof mapExperiment>[0]
-    | undefined
-  if (!row) {
-    res.status(404).json({ error: 'Experiment not found' })
-    return
-  }
-
-  const exp = mapExperiment(row)
-  if (exp.modelIds.length < 2) {
-    res.status(400).json({ error: 'Eksperyment wymaga co najmniej 2 modeli.' })
-    return
-  }
-
-  const modelIds = [...new Set(exp.modelIds.map((id) => resolveModelName(id)))]
-  if (modelIds.length < 2) {
-    res.status(400).json({ error: 'Eksperyment wymaga co najmniej 2 różnych modeli.' })
-    return
-  }
-  for (const id of modelIds) ensureModelExists(id)
-
-  const bodyConfig = req.body as {
-    autoJudge?: boolean
-    judgeModel?: string
-    pairingMode?: 'auto' | 'full' | 'circle'
-    config?: { apiKey?: string; baseUrl?: string; judgeModel?: string }
-  }
-  const llmConfig = bodyConfig?.config ?? {}
-  const autoJudge = Boolean(bodyConfig.autoJudge)
-  const { pairs: modelPairs, mode: pairingMode } = buildModelPairs(
-    modelIds,
-    bodyConfig.pairingMode ?? 'auto',
-  )
-
-  db.prepare(`UPDATE experiments SET status = 'running' WHERE id = ?`).run(exp.id)
-
-  const taskIds = exp.taskIds.length > 0 ? exp.taskIds : ['task-001']
-  const trials = Math.max(1, exp.trials || 1)
-  const generatedPairs: ArenaPairRow[] = []
-  const judgedResults: Array<Awaited<ReturnType<typeof judgeStoredPair>>> = []
-  const errors: Array<{ taskId: string; modelA: string; modelB: string; error: string }> = []
-
-  try {
-    for (let trial = 0; trial < trials; trial++) {
-      for (const taskId of taskIds) {
-        const taskRow = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(taskId) as
-          | Parameters<typeof mapTask>[0]
-          | undefined
-        if (!taskRow) continue
-        const task = mapTask(taskRow)
-
-        // Circle: nowe sąsiedztwo na każde zadanie → szersze pokrycie Elo
-        const pairsForTask =
-          pairingMode === 'circle' ? circleModelPairs(modelIds) : modelPairs
-
-        for (const [modelAId, modelBId] of pairsForTask) {
-          try {
-            const pairRow = await generateArenaPair({
-              taskId: task.id,
-              taskContent: task.content,
-              taskTitle: task.title,
-              criteria: task.criteria,
-              experimentId: exp.id,
-              experimentName: exp.name,
-              promptVariant: exp.promptVariant,
-              modelAId,
-              modelBId,
-              temperature: exp.temperature,
-              maxTokens: exp.maxTokens,
-              apiKey: llmConfig.apiKey,
-              baseUrl: llmConfig.baseUrl,
-            })
-            generatedPairs.push(pairRow)
-
-            if (autoJudge) {
-              try {
-                judgedResults.push(
-                  await judgeStoredPair(pairRow, {
-                    apiKey: llmConfig.apiKey,
-                    baseUrl: llmConfig.baseUrl,
-                    judgeModel: bodyConfig.judgeModel || llmConfig.judgeModel,
-                  }),
-                )
-              } catch (err) {
-                errors.push({taskId:task.id,modelA:modelAId,modelB:modelBId,error:`Sędzia: ${err instanceof Error ? err.message : String(err)}`})
-              }
-            }
-          } catch (err: unknown) {
-            errors.push({
-              taskId: task.id,
-              modelA: modelAId,
-              modelB: modelBId,
-              error: err instanceof Error ? err.message : String(err),
-            })
-          }
-        }
-      }
-    }
-  } finally {
-    db.prepare(`UPDATE experiments SET status = 'completed' WHERE id = ?`).run(exp.id)
-  }
-
-  const updatedExp = mapExperiment(
-    db.prepare(`SELECT * FROM experiments WHERE id = ?`).get(exp.id) as Parameters<
-      typeof mapExperiment
-    >[0],
-  )
-
+  const id = req.params.id
+  const { run, pairs, pairingMode } = await runExperiment(id, (req.body ?? {}) as RunOptions)
+  const experiment = getExperiment(id).experiment
   res.json({
-    experiment: updatedExp,
-    pairsCreated: generatedPairs.map(mapPair),
-    judgedCount: judgedResults.length,
-    judged: judgedResults,
-    pairingMode,
-    modelCount: modelIds.length,
-    errorCount: errors.length,
-    errors,
+    experiment: { ...experiment, run }, run, pairingMode, pairsCreated: pairs.map(mapPair),
+    judgedCount: run.judged, errorCount: run.errors.length, errors: run.errors, modelCount: experiment.modelIds.length,
   })
 })
-
-/* ─── Analytics ─── */
-/** Modele z co najmniej jednym realnym wynikiem pairwise (głos / ocena). */
 const TESTED_LEADERBOARD_SQL = `
   SELECT * FROM leaderboard
   WHERE (wins + losses + ties + both_bad) > 0
   ORDER BY elo DESC
 `
 
-// Scoped analytics without mutating global tables; each Elo starts at 1200.
 app.get('/api/analytics/scoped', (req, res) => {
-  const scope = req.query.origin ?? 'live'
-  if (typeof scope !== 'string' || !['live','legacy','demo','all'].includes(scope)) { res.status(400).json({error:'Nieznane pochodzenie danych'}); return }
-  const where = scope === 'all' ? '' : ' WHERE p.origin=?'
-  const args = scope === 'all' ? [] : [scope]
-  const rows = db.prepare(`SELECT p.*,t.category FROM arena_pairs p JOIN tasks t ON t.id=p.task_id${where}`).all(...args) as AnalyticsPair[]
-  const costs = db.prepare(`SELECT j.created_at,j.cost FROM judge_cost_events j JOIN arena_pairs p ON p.id=j.pair_id${where}`).all(...args) as JudgeCost[]
-  const data = calculateAnalytics(rows,costs)
-  const leaderboard = data.leaderboard.filter(r=>r.wins+r.losses+r.ties+r.both_bad>0).sort((a,b)=>b.elo-a.elo || a.model_id.localeCompare(b.model_id)).map(r=>({modelId:r.model_id,wins:r.wins,losses:r.losses,ties:r.ties,bothBad:r.both_bad,elo:Math.round(r.elo),avgScore:r.avg_score,scoreCount:r.score_count,hallucinationChecked:r.hallucination_checked,avgLatencyMs:r.avg_latency_ms,totalCostUsd:r.total_cost_usd,hallucinationRate:r.hallucination_rate,errorRate:r.error_rate,categoryScores:JSON.parse(r.category_scores)}))
-  const checked = data.leaderboard.reduce((n,r)=>n+r.hallucination_checked,0)
-  const flags = data.leaderboard.reduce((n,r)=>n+r.hallucination_count,0)
-  const generationEvents = scope === 'all' || scope === 'live' ? db.prepare('SELECT * FROM generation_events ORDER BY id').all() as Array<{success:number;metadata:string;cost_usd:number|null;[k:string]:unknown}> : []
-  const events = generationEvents.map(r=>({...r,metadata:JSON.parse(r.metadata)}))
-  const costSources = {api:0,estimated:0,unknown:0,legacy:0}
-  for (const row of rows) for (const raw of [row.model_a_meta,row.model_b_meta]) {
-    if (!raw) costSources.legacy++
-    else { const source: unknown = JSON.parse(raw).costSource; if (source === 'api' || source === 'estimated' || source === 'unknown') costSources[source]++; else costSources.unknown++ }
-  }
-  const judged = data.daily.reduce((n,r)=>n+r.comparisons,0)
-  res.json({origin:scope, leaderboard, categories:data.categories.map(r=>({category:r.category,avgScore:r.avg_score,comparisons:r.comparisons,hallucinations:r.hallucinations})),
-    variants:data.variants.map(r=>({variant:r.variant,avgScore:r.avg_score,winRate:null,hallucinations:r.hallucinations,avgLatency:r.avg_latency})),
-    daily:data.daily, overview:{totalComparisons:judged,totalCostUsd:data.daily.reduce((n,r)=>n+r.cost,0),avgHallucinationRate:checked?flags/checked:0,hallucinationChecked:checked,topModelId:leaderboard[0]?.modelId??null,topElo:leaderboard[0]?.elo??null,costSources,generationCalls:events.length,generationFailures:events.filter(r=>!r.success).length},
-    pairs:rows.map(mapPair),generationEvents:events})
+  res.json(scopedResearch(reportFilters(req.query)))
 })
 
 app.get('/api/analytics/overview', (_req, res) => {
@@ -933,7 +635,9 @@ app.get('/api/analytics/overview', (_req, res) => {
     db.prepare(`SELECT COUNT(*) AS c FROM arena_pairs`).get() as { c: number }
   ).c
   const judged = (
-    db.prepare(`SELECT COUNT(*) AS c FROM arena_pairs WHERE vote IS NOT NULL`).get() as {
+    db.prepare(`SELECT COUNT(*) AS c FROM arena_pairs WHERE vote IS NOT NULL
+      AND model_a_error IS NULL AND model_b_error IS NULL
+      AND (origin != 'live' OR vote_source = 'human')`).get() as {
       c: number
     }
   ).c
@@ -1074,7 +778,7 @@ app.get('/api/analytics/export', (_req, res) => {
     errorRate: r.error_rate,
     categoryScores: JSON.parse(String(r.category_scores)),
   }))
-  const pairs = (db.prepare(`SELECT * FROM arena_pairs`).all() as ArenaPairRow[]).map(mapPair)
+  const pairs = (db.prepare(`SELECT p.* FROM arena_pairs p WHERE ${visiblePairSql}`).all() as ArenaPairRow[]).map(mapPair)
   res.json({
     exportedAt: new Date().toISOString(),
     leaderboard,
@@ -1086,10 +790,17 @@ app.get('/api/analytics/export', (_req, res) => {
 })
 
 app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof BenchmarkInputError) {
+    res.status(err.status).json({ error: err.message })
+    return
+  }
   console.error(err)
   res.status(500).json({ error: err.message || 'Internal error' })
 })
 
-app.listen(PORT, () => {
-  console.log(`[api] ModelEval backend listening on http://localhost:${PORT}`)
-})
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+  recoverExperimentRuns()
+  app.listen(PORT, '127.0.0.1', () => {
+    console.log(`[api] ModelEval backend listening on http://localhost:${PORT}`)
+  })
+}

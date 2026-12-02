@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, Filter, Loader2, Plus, Search, Table2, Upload } from 'lucide-react'
 import { api } from '../api/client'
 import { categoryLabels } from '../data/labels'
@@ -8,11 +8,16 @@ import { exportCSV, exportJSON } from '../utils/export'
 import { cn } from '../utils/cn'
 
 const categories = Object.keys(categoryLabels) as TaskCategory[]
+const NEW_TASK_ID = 'draft:new'
 
 export function Benchmark() {
   const [tasks, setTasks] = useState<BenchmarkTask[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [version, setVersion] = useState('')
+  const [message, setMessage] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState<TaskCategory | 'all'>('all')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -22,8 +27,11 @@ export function Benchmark() {
     let cancelled = false
     ;(async () => {
       try {
-        const list = await api.tasks.list()
-        if (!cancelled) setTasks(list)
+        const benchmark = await api.tasks.benchmark()
+        if (!cancelled) {
+          setTasks(benchmark.tasks)
+          setVersion(benchmark.version)
+        }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : 'Błąd API')
       } finally {
@@ -53,38 +61,44 @@ export function Benchmark() {
     setDraft({ ...task })
   }
 
-  const saveEdit = async () => {
+  const runOperation = async (operation: () => Promise<void>) => {
+    setBusy(true)
+    setError(null)
+    setMessage(null)
+    try { await operation() }
+    catch (e) { setError(e instanceof Error ? e.message : 'Operacja nie powiodła się.') }
+    finally { setBusy(false) }
+  }
+
+  const saveEdit = () => runOperation(async () => {
     if (!editingId) return
-    const updated = await api.tasks.update(editingId, draft)
-    setTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)))
+    if (editingId === NEW_TASK_ID) await api.tasks.create(draft)
+    else await api.tasks.update(editingId, draft)
+    const updated = await api.tasks.benchmark()
+    setTasks(updated.tasks)
+    setVersion(updated.version)
     setEditingId(null)
+  })
+
+  const addTask = () => {
+    setEditingId(NEW_TASK_ID)
+    setDraft({ title: '', content: '', category: 'wiedza', criteria: '', expectedElements: [], difficulty: 2 })
+    setCategory('all')
+    setQuery('')
   }
 
-  const addTask = async () => {
-    const task = await api.tasks.create({
-      title: 'Nowe zadanie',
-      content: 'Treść pytania…',
-      category: 'wiedza',
-      criteria: 'Kryteria poprawności…',
-      expectedElements: ['element 1'],
-      difficulty: 2,
-    })
-    setTasks((prev) => [task, ...prev])
-    startEdit(task)
-  }
-
-  const importDemo = async () => {
-    const task = await api.tasks.create({
-      title: 'Import CSV — przykładowe zadanie',
-      content:
-        'Wyjaśnij różnicę między precision a recall w jednym akapicie z przykładem.',
-      category: 'wiedza',
-      criteria: 'Obie definicje + przykład TP/FP/FN.',
-      expectedElements: ['precision', 'recall', 'przykład'],
-      difficulty: 2,
-    })
-    setTasks((prev) => [task, ...prev])
-  }
+  const importFile = (file: File) => runOperation(async () => {
+    const ext = file.name.toLowerCase().split('.').pop()
+    if (ext !== 'csv' && ext !== 'json') throw new Error('Wybierz plik CSV lub JSON.')
+    const result = await api.tasks.import(ext, await file.text())
+    setTasks(result.tasks)
+    setVersion(result.version)
+    setMessage(`Dodano ${result.imported} zadań. Pominięto ${result.skipped} identycznych wpisów.`)
+  })
+  const visibleTasks = editingId === NEW_TASK_ID
+    ? [{ id: NEW_TASK_ID, title: '', content: '', category: 'wiedza', criteria: '',
+      expectedElements: [], difficulty: 2 } satisfies BenchmarkTask, ...filtered]
+    : filtered
 
   const counts = useMemo(() => {
     const map: Record<string, number> = {}
@@ -100,8 +114,6 @@ export function Benchmark() {
     )
   }
 
-  if (error) return <div className="p-6 text-arena-danger">{error}</div>
-
   return (
     <div className="animate-fade-in space-y-6 p-6">
       <header className="flex flex-wrap items-start justify-between gap-4">
@@ -111,15 +123,20 @@ export function Benchmark() {
           </div>
           <div>
             <h1 className="text-xl font-semibold text-arena-text">Zarządzanie benchmarkiem</h1>
-            <p className="text-sm text-arena-muted">CRUD zadań w SQLite</p>
+            {version && <p className="font-mono text-xs text-arena-muted" title={version}>Wersja {version.slice(0, 12)}</p>}
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => void importDemo()}>
+          <input ref={fileInput} type="file" accept=".csv,.json" className="hidden" onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (file) void importFile(file)
+          }} />
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => fileInput.current?.click()}>
             <Upload className="h-3.5 w-3.5" />
-            Import CSV
+            Import CSV / JSON
           </Button>
-          <Button variant="outline" size="sm" onClick={() => exportJSON('benchmark-tasks.json', tasks)}>
+          <Button variant="outline" size="sm" onClick={() => exportJSON('benchmark-tasks.json', { version, tasks })}>
             <Download className="h-3.5 w-3.5" />
             JSON
           </Button>
@@ -132,23 +149,29 @@ export function Benchmark() {
                 tasks.map((t) => ({
                   id: t.id,
                   title: t.title,
+                  content: t.content,
                   category: t.category,
                   difficulty: t.difficulty,
                   criteria: t.criteria,
-                  expected: t.expectedElements.join('|'),
+                  expectedElements: JSON.stringify(t.expectedElements),
+                  referenceAnswer: t.referenceAnswer ?? '',
+                  version: t.version,
                 })),
+                true,
               )
             }
           >
             <Download className="h-3.5 w-3.5" />
             CSV
           </Button>
-          <Button size="sm" onClick={() => void addTask()}>
+          <Button size="sm" disabled={busy} onClick={addTask}>
             <Plus className="h-3.5 w-3.5" />
             Dodaj zadanie
           </Button>
         </div>
       </header>
+      {error && <p role="alert" className="text-sm text-arena-danger">{error}</p>}
+      {message && <p role="status" className="text-sm text-arena-success">{message}</p>}
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
         {categories.map((c) => (
@@ -216,23 +239,27 @@ export function Benchmark() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((task) => {
+              {visibleTasks.map((task) => {
                 const isEditing = editingId === task.id
                 return (
                   <tr
                     key={task.id}
                     className="border-b border-arena-border/70 align-top hover:bg-arena-elevated/30"
                   >
-                    <td className="px-5 py-3 font-mono text-xs text-arena-muted">{task.id}</td>
+                    <td className="px-5 py-3 font-mono text-xs text-arena-muted">
+                      {task.id === NEW_TASK_ID ? 'Nowe' : `${task.id} · v${task.version ?? 1}`}
+                    </td>
                     <td className="px-3 py-3">
                       {isEditing ? (
                         <div className="space-y-2">
                           <input
+                            aria-label="Tytuł zadania"
                             value={draft.title ?? ''}
                             onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                             className="w-full rounded border border-arena-border bg-arena-bg px-2 py-1 text-sm outline-none focus:border-arena-accent"
                           />
                           <textarea
+                            aria-label="Treść dla modeli"
                             value={draft.content ?? ''}
                             onChange={(e) => setDraft({ ...draft, content: e.target.value })}
                             rows={3}
@@ -293,10 +320,19 @@ export function Benchmark() {
                       {isEditing ? (
                         <div className="space-y-2">
                           <textarea
+                            aria-label="Kryteria oceny"
                             value={draft.criteria ?? ''}
                             onChange={(e) => setDraft({ ...draft, criteria: e.target.value })}
                             rows={2}
                             className="w-full rounded border border-arena-border bg-arena-bg px-2 py-1 text-xs outline-none"
+                          />
+                          <textarea
+                            aria-label="Odpowiedź referencyjna"
+                            value={draft.referenceAnswer ?? ''}
+                            onChange={e => setDraft({ ...draft, referenceAnswer: e.target.value })}
+                            rows={3}
+                            placeholder="Odpowiedź referencyjna dla oceniających"
+                            className="w-full rounded border border-arena-border bg-arena-bg px-2 py-1 text-xs outline-none focus:border-arena-accent"
                           />
                           <input
                             value={(draft.expectedElements ?? []).join(', ')}
@@ -316,6 +352,7 @@ export function Benchmark() {
                       ) : (
                         <>
                           <div className="max-w-xs text-xs text-arena-muted">{task.criteria}</div>
+                          {task.referenceAnswer && <p className="mt-1 whitespace-pre-wrap text-xs text-arena-muted">{task.referenceAnswer}</p>}
                           <div className="mt-1.5 flex flex-wrap gap-1">
                             {task.expectedElements.map((el) => (
                               <span
@@ -332,15 +369,15 @@ export function Benchmark() {
                     <td className="px-5 py-3">
                       {isEditing ? (
                         <div className="flex gap-1">
-                          <Button size="sm" onClick={() => void saveEdit()}>
+                          <Button size="sm" disabled={busy} onClick={() => void saveEdit()}>
                             Zapisz
                           </Button>
-                          <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
+                          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditingId(null)}>
                             Anuluj
                           </Button>
                         </div>
                       ) : (
-                        <Button size="sm" variant="secondary" onClick={() => startEdit(task)}>
+                        <Button size="sm" variant="secondary" disabled={busy} onClick={() => startEdit(task)}>
                           Edytuj
                         </Button>
                       )}

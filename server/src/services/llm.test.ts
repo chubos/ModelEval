@@ -76,3 +76,23 @@ test('niepoprawny JSON jest odrzucany', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response('not-json'))
   await assert.rejects(callLlmChat(messages, config), /nieprawidłowy JSON/)
 })
+
+test('klucz serwera jest ograniczony do skonfigurowanego adresu', async t => {
+  const mock = t.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer server-key')
+    return json(success())
+  })
+  const { OPENROUTER_BASE_URL, OPENROUTER_API_KEY } = process.env
+  t.after(() => {
+    if (OPENROUTER_BASE_URL === undefined) delete process.env.OPENROUTER_BASE_URL
+    else process.env.OPENROUTER_BASE_URL = OPENROUTER_BASE_URL
+    if (OPENROUTER_API_KEY === undefined) delete process.env.OPENROUTER_API_KEY
+    else process.env.OPENROUTER_API_KEY = OPENROUTER_API_KEY
+  })
+  process.env.OPENROUTER_BASE_URL = 'https://provider.example/v1'
+  process.env.OPENROUTER_API_KEY = 'server-key'
+  await assert.rejects(callLlmChat(messages, { model: config.model, baseUrl: 'https://other.example/v1' }), /Brak klucza/)
+  assert.equal(mock.mock.callCount(), 0)
+  await callLlmChat(messages, { model: config.model, baseUrl: 'https://provider.example/v1/' })
+  assert.equal(mock.mock.callCount(), 1)
+})

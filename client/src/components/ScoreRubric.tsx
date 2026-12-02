@@ -10,12 +10,14 @@ export function ScoreRubric({
   scores,
   onChange,
   readOnly,
+  reasons,
 }: {
   label: string
   tone: 'a' | 'b'
   scores: RubricScores
   onChange?: (next: RubricScores) => void
   readOnly?: boolean
+  reasons?: Record<keyof RubricScores, string>
 }) {
   const total = weightedScore(scores)
 
@@ -47,7 +49,7 @@ export function ScoreRubric({
             </label>
             <span className="font-mono text-xs text-arena-text">{scores[key]}</span>
           </div>
-          <input
+          {reasons ? <p className="text-xs text-arena-dim">{reasons[key]}</p> : <input
             type="range"
             min={1}
             max={5}
@@ -61,7 +63,7 @@ export function ScoreRubric({
               'h-1.5 w-full cursor-pointer appearance-none rounded-full bg-arena-elevated accent-current disabled:cursor-default',
               tone === 'a' ? 'accent-sky-400' : 'accent-orange-400',
             )}
-          />
+          />}
         </div>
       ))}
     </div>

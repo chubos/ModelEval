@@ -1,4 +1,5 @@
 export interface LlmRequestConfig {
+  maxAttempts?: number
   apiKey?: string
   baseUrl?: string
   model: string
@@ -60,6 +61,13 @@ export function resolveModelName(model: string): string {
   if (typeof model !== 'string') return ''
   const trimmed = model.trim()
   return Object.hasOwn(MODEL_ALIASES, trimmed) ? MODEL_ALIASES[trimmed] : trimmed
+}
+
+export function estimateLlmCostUsd(model: string, inputBytes: number, maxOutputTokens: number): number | null {
+  if (model.endsWith(':free')) return 0
+  if (!Object.hasOwn(MODEL_PRICING, model)) return null
+  const price = MODEL_PRICING[model]
+  return ((inputBytes + 100) * price.promptPer1M + maxOutputTokens * price.completionPer1M) / 1_000_000
 }
 
 export function normalizeBaseUrl(inputUrl?: string): string {
@@ -167,8 +175,12 @@ export async function callLlmChat(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   config: LlmRequestConfig,
 ): Promise<LlmCompletionResult> {
-  const apiKey = resolveApiKey(config.apiKey)
+  if ((config.apiKey != null && typeof config.apiKey !== 'string') ||
+      (config.baseUrl != null && typeof config.baseUrl !== 'string')) {
+    throw new Error('Klucz API i Base URL muszą być tekstem.')
+  }
   const baseUrl = normalizeBaseUrl(config.baseUrl)
+  const apiKey = config.apiKey?.trim() || (baseUrl === normalizeBaseUrl() ? resolveApiKey() : '')
   let url: URL
   try { url = new URL(baseUrl) } catch { throw new Error('Nieprawidłowy adres Base URL.') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -179,7 +191,7 @@ export async function callLlmChat(
     throw new Error('Nieszyfrowane HTTP jest dozwolone tylko dla lokalnego API.')
   }
   if (!apiKey && !isLocal) {
-    throw new Error('Brak klucza API. Podaj klucz w Ustawieniach lub w pliku .env.')
+    throw new Error('Brak klucza API dla wybranego adresu. Podaj klucz dostawcy w Ustawieniach.')
   }
   const endpoint = `${baseUrl}/chat/completions`
   const isOpenRouter = ['openrouter.ai', 'eu.openrouter.ai', 'us.openrouter.ai'].includes(url.hostname)
@@ -207,7 +219,8 @@ export async function callLlmChat(
     headers['X-Title'] = 'ModelEval Arena'
   }
   const start = performance.now()
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+  const maxAttempts = config.maxAttempts ?? MAX_ATTEMPTS
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
     let response: Response
@@ -230,7 +243,7 @@ export async function callLlmChat(
       const error = record(errorBody.error)
       const detail = safeDetail(error.message ?? errorBody.message ?? raw, apiKey)
       const delay = retryDelay(response, attempt, errorBody)
-      if ([429, 503].includes(response.status) && attempt < MAX_ATTEMPTS && delay !== undefined) {
+      if ([429, 503].includes(response.status) && attempt < maxAttempts && delay !== undefined) {
         await new Promise<void>(resolve => setTimeout(resolve, delay))
         continue
       }
