@@ -172,6 +172,7 @@ test('Arena i AI Judge z kopią bazy demonstracyjnej oraz symulowanym dostawcą'
     assert.deepEqual(judged.pair.rubricA, rubric)
     assert.equal(judged.pair.judgeResult?.judgePromptVersion, '2')
     assert.equal(judged.pair.judgeResult?.costUsd, 0.001)
+    assert.equal(requests.at(-1)?.max_tokens, 2500)
     assert.equal(judged.pair.judgeResult?.firstAnswer, 'b')
     assert.equal(judged.pair.judgeResult?.vote, 'b_wins')
     const report = await send<{ judgeBias: { orderTrials: number; orderChanges: number } }>('/api/analytics/scoped?experiment=exp-live')
@@ -289,6 +290,28 @@ test('Arena i AI Judge z kopią bazy demonstracyjnej oraz symulowanym dostawcą'
     assert.equal(run.status, 'limited')
     assert.match(run.stopReason, /nie można go oszacować/)
     assert.equal(run.calls, 0)
+    assert.equal(requests.length, before)
+  })
+
+  await t.test('estymacja oceny AI uwzględnia pełne 2500 tokenów odpowiedzi sędziego', async () => {
+    const task = await send<{ id: string }>('/api/tasks', {
+      title: 'Próba', content: 'Odpowiedz.', category: 'wiedza', criteria: 'Zwięźle.',
+    }, 201)
+    const exp = await send<{ id: string }>('/api/experiments', {
+      name: 'Estymacja kosztu sędziego', modelIds: ['openai/gpt-4o-mini'], taskIds: [task.id],
+      promptVariants: ['A', 'B'], trials: 1, maxTokens: 1, judgeModel: 'google/gemini-3.5-flash',
+    }, 201)
+    const route = `/api/experiments/${exp.id}/preview`
+    const config = { baseUrl: 'https://openrouter.ai/api/v1' }
+    const before = requests.length
+    type Preview = { requests: number; estimatedCostUsd: number | null }
+    const generation = await send<Preview>(route, { config })
+    const withJudge = await send<Preview>(route, { config, autoJudge: true })
+    assert.equal(generation.requests, 2)
+    assert.equal(withJudge.requests, 3)
+    assert(generation.estimatedCostUsd !== null && withJudge.estimatedCostUsd !== null)
+    // The listed output price is $9 per million tokens, before including judge input.
+    assert(withJudge.estimatedCostUsd - generation.estimatedCostUsd > (2500 * 9) / 1_000_000)
     assert.equal(requests.length, before)
   })
 

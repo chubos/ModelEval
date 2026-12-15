@@ -2,6 +2,7 @@ import { randomInt, randomUUID } from 'node:crypto'
 import { db, latestJudgment, type ArenaPairRow } from '../db.ts'
 import type { BenchmarkTask, ExperimentConfig, PromptVariantId, RunStatus } from '../types/index.ts'
 import { benchmarkManifest, BenchmarkInputError } from './benchmark.ts'
+import { DEFAULT_JUDGE_MAX_TOKENS } from './judge.ts'
 import { estimateLlmCostUsd } from './llm.ts'
 import { generateArenaPair, getPromptTemplate, renderPrompt, type PromptTemplate } from './pairFactory.ts'
 
@@ -68,7 +69,7 @@ function stepEstimate(plan: Plan, step: Step): number | null {
     estimateLlmCostUsd(step.modelB, bytesB, plan.maxTokens),
   ]
   const judgeBytes = Buffer.byteLength(JSON.stringify(task)) + bytesA + 2_500 + 16 * plan.maxTokens
-  const judge = plan.autoJudge ? estimateLlmCostUsd(plan.judgeModel, judgeBytes, 1800) : 0
+  const judge = plan.autoJudge ? estimateLlmCostUsd(plan.judgeModel, judgeBytes, DEFAULT_JUDGE_MAX_TOKENS) : 0
   if (generationCosts[0] === null || generationCosts[1] === null || judge === null) return null
   return generationCosts[0] + generationCosts[1] + judge
 }

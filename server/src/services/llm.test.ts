@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { callLlmChat } from './llm.ts'
+import { callLlmChat, resolveModelName } from './llm.ts'
 
 const messages = [{ role: 'user' as const, content: 'Ile wynosi 15 × 12?' }]
 const config = { apiKey: 'test-key', baseUrl: 'https://openrouter.ai/api/v1', model: 'example/model:free' }
@@ -10,6 +10,14 @@ const success = (usage: Record<string, unknown> = {}) => ({
   usage: { prompt_tokens: 10, completion_tokens: 5, ...usage },
 })
 const json = (data: unknown, status = 200, headers?: HeadersInit) => new Response(JSON.stringify(data), { status, headers })
+
+test('identyfikatory i skróty Gemini 2.5 oraz 3.5 wybierają odpowiednie wersje', () => {
+  for (const shortId of ['gemini-2.5-flash', 'gemini-3.5-flash']) {
+    const fullId = `google/${shortId}`
+    assert.equal(resolveModelName(shortId), fullId)
+    assert.equal(resolveModelName(fullId), fullId)
+  }
+})
 
 test('koszt 0 z API i metadane', async t => {
   t.mock.method(globalThis, 'fetch', async () => json(success({ cost: 0 })))

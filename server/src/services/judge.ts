@@ -34,6 +34,8 @@ export interface JudgeResult {
   costSource: 'api' | 'estimated' | 'unknown'
 }
 
+export const DEFAULT_JUDGE_MAX_TOKENS = 2500
+
 const JUDGE_PROMPT_VERSION = '2'
 const RUBRIC_KEYS = ['correctness', 'instructionFollow', 'completeness', 'clarity', 'verifiability'] as const
 const EXAMPLE_RUBRIC = {
@@ -134,7 +136,7 @@ export async function judgePairwise(
       { role: 'user', content: buildJudgeUserPrompt(ordered) },
     ],
     { apiKey: config.apiKey, baseUrl: config.baseUrl, model: judgeModel, temperature: 0,
-      maxTokens: config.maxTokens ?? 2500, maxAttempts: config.maxAttempts },
+      maxTokens: config.maxTokens ?? DEFAULT_JUDGE_MAX_TOKENS, maxAttempts: config.maxAttempts },
   )
   if (completion.finishReason === 'length') throw new Error('Sędzia LLM przekroczył limit tokenów.')
   const result = parseJudgment(completion.content)
